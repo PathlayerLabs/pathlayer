@@ -35,7 +35,12 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from pathlayer.adapters.openclaw_facts import FactKind, OpenClawFact, extract_facts
+from pathlayer.adapters.openclaw_facts import (
+    NOT_RUN_BY_PATHLAYER,
+    OpenClawFact,
+    extract_facts,
+    ledger_status,
+)
 from pathlayer.adapters.openclaw_lifecycle import AGENT_END, attempt_end_error
 from pathlayer.adapters.openclaw_readable import (
     clock_text,
@@ -247,7 +252,7 @@ _TEMPLATES: dict[str, tuple[str, tuple[str, ...]]] = {
 
 _ALWAYS = (
     "Anything under 'unproven' in the proof ledger is not observed: check it by hand "
-    "before relying on it.",
+    "before relying on it. A call Pathlayer blocked never ran: there is nothing to check.",
 )
 
 
@@ -457,19 +462,6 @@ def _received_at(raw: Sequence[Mapping[str, Any]]) -> dict[int, str]:
     return times
 
 
-def _fact_status(fact: OpenClawFact) -> str:
-    if fact.kind is FactKind.COMMAND_BACKGROUNDED:
-        return LEDGER_UNPROVEN
-    if fact.kind in {
-        FactKind.COMMAND_SUCCEEDED,
-        FactKind.FILE_WRITTEN,
-        FactKind.FILE_EDITED,
-        FactKind.FILE_READ,
-    }:
-        return LEDGER_PROVEN
-    return LEDGER_FAILED
-
-
 def _attempts(
     gate_records: Sequence[Mapping[str, Any]],
     facts: Sequence[OpenClawFact],
@@ -484,7 +476,7 @@ def _attempts(
     failed_ids = {
         fact.tool_call_id
         for fact in facts
-        if fact.tool_call_id is not None and _fact_status(fact) == LEDGER_FAILED
+        if fact.tool_call_id is not None and ledger_status(fact) == LEDGER_FAILED
     }
     groups: dict[tuple[str, str | None], dict[str, Any]] = {}
     if gate_records:
@@ -527,7 +519,7 @@ def _attempts(
                 },
             )
             group["calls"] += 1
-            group["failed"] += int(_fact_status(fact) == LEDGER_FAILED)
+            group["failed"] += int(ledger_status(fact) == LEDGER_FAILED)
             at = received.get(fact.sequence)
             group["first_at"] = group["first_at"] or at
             group["last_at"] = at or group["last_at"]
@@ -547,7 +539,7 @@ def _attempts(
 
 def _last_clean_call(facts: Sequence[OpenClawFact], times: Mapping[int, str]) -> dict[str, Any]:
     for fact in reversed(facts):
-        if _fact_status(fact) == LEDGER_PROVEN:
+        if ledger_status(fact) == LEDGER_PROVEN:
             return {
                 "status": OBSERVED,
                 "event_id": fact.event_id,
@@ -690,13 +682,20 @@ def _summary(dossier: Mapping[str, Any]) -> list[str]:
         column: sum(entry["count"] for entry in ledger[column])
         for column in (LEDGER_PROVEN, LEDGER_FAILED, LEDGER_UNPROVEN)
     }
+    # A call Pathlayer blocked is already counted as blocked: it never ran, so
+    # it is nothing left to verify either.
+    counts[LEDGER_UNPROVEN] -= sum(
+        entry["count"]
+        for entry in ledger[LEDGER_UNPROVEN]
+        if str(entry.get("statement", "")).endswith(NOT_RUN_BY_PATHLAYER)
+    )
     after = why.get("tool_calls_after_stop")
     ran_after = f"; {after} call(s) ran after the stop decision" if after else ""
     return [
         f"{why['headline']}{when}{detail}.",
         f"{counts[LEDGER_PROVEN]} proven, {counts[LEDGER_FAILED]} failed, "
         f"{counts[LEDGER_UNPROVEN]} unproven fact(s); {blocked} call(s) blocked by "
-        f"Pathlayer{ran_after}.",
+        f"Pathlayer (not run){ran_after}.",
         f"Decision needed: {dossier['options']['decision']}.",
     ]
 
@@ -918,7 +917,8 @@ def render_resume_markdown(dossier: Mapping[str, Any]) -> str:
                 "",
                 "Observed facts, not a verdict on the task. Proven: the call's own result shows "
                 "it was done (a command exited 0, a file was written or read). Failed: its "
-                "result shows it was not. Unproven: its result says neither.",
+                "result shows it was not. Unproven: its result says neither, or Pathlayer "
+                "blocked the call so it never ran.",
             ]
         )
         for column in columns:

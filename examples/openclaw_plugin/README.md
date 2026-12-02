@@ -393,10 +393,11 @@ columns:
   (`result.details.exitCode`), a file the `write` tool confirmed writing or the
   `edit` tool confirmed editing, a file the `read` tool returned text for;
 - `failed`: a command that exited non-zero or timed out, a failed call, a call
-  blocked by Pathlayer or by OpenClaw;
+  denied by OpenClaw or by another plugin;
 - `unproven`: a command sent to the background (its exit 0 only says it
-  started), and calls whose result says nothing observable about how they
-  ended (a search), counted per tool.
+  started), a call blocked by Pathlayer (it never ran: "not run", neither done
+  nor a failure of the agent), and calls whose result says nothing observable
+  about how they ended (a search), counted per tool.
 
 With a progress contract configured (ANC-4, `detectors.progress_proof`), the
 ledger also lists each required checkpoint at its last observation by the

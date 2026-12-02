@@ -412,9 +412,12 @@ def test_identical_facts_are_one_entry_with_a_count() -> None:
     failed = ledger.column(LEDGER_FAILED)
     assert [(entry.statement, entry.count) for entry in failed] == [
         ("`cat missing` exited 1", 3),
-        ("`cat missing` blocked by Pathlayer", 1),
     ]
     assert failed[0].sequences == (2, 3, 4)
+    # Pathlayer's refusal never ran: no failure of the agent, nothing proven.
+    assert [(entry.statement, entry.count) for entry in ledger.column(LEDGER_UNPROVEN)] == [
+        ("`cat missing` not run: blocked by Pathlayer", 1),
+    ]
     text = "\n".join(ledger.describe_lines())
     assert "`cat missing` exited 1 (x3)" in text
     assert "proven: none" in text
@@ -561,3 +564,16 @@ def test_a_proof_record_from_outside_the_recorder_is_ignored() -> None:
         {"sequence": 3, "internal_lifecycle": True, "payload": "not an object"},
     ]
     assert build_proof_ledger(records).entries == ()
+
+
+def test_only_pathlayer_refusals_leave_the_failed_column() -> None:
+    by_other = _exec("rm -rf /")
+    by_other["result"]["details"] = {"status": "blocked", "deniedReason": "plugin-approval"}
+    ledger = build_proof_ledger([_record(5, _blocked()), _record(6, by_other)])
+
+    assert [entry.statement for entry in ledger.column(LEDGER_FAILED)] == [
+        "`rm -rf /` denied by OpenClaw (plugin-approval)"
+    ]
+    assert [entry.statement for entry in ledger.column(LEDGER_UNPROVEN)] == [
+        "`cat missing` not run: blocked by Pathlayer"
+    ]
