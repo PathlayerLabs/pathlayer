@@ -37,7 +37,7 @@ field is optional and falls back to the `ToolEvent` default when absent:
 | `result` | `null` | Raw result. |
 | `cost_usd` | `0.0` | Cost of the call. |
 | `ts` | `0.0` | Event-sourced timestamp (the detection loop never reads the wall clock). |
-| `kind` | `"tool_call"` | Includes `tool_call`, resource events, and the duration watchdog's `run_start`/`run_timeout`. |
+| `kind` | `"tool_call"` | Includes `tool_call`, resource events, the duration watchdog's `run_start`/`run_timeout`, and `gate_refusal` (an OpenClaw call Pathlayer's gate refused; ignored by the action detectors). |
 | `run_id` | `null` | Run identifier (cross-run state). |
 | `metadata` | `{}` | Free-form per-event data. |
 

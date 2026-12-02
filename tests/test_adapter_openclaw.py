@@ -505,3 +505,99 @@ def test_input_ratio_boundaries_preserve_total(ratio: float, expected_input: int
     )[0]
     assert event.metadata["input_tokens"] == expected_input
     assert event.metadata["input_tokens"] + event.metadata["output_tokens"] == 5
+
+
+def _refused(details: Any, *, error: str | None = None) -> dict[str, Any]:
+    """An ``after_tool_call`` for a refused call, shaped like OpenClaw 2026.7.1's."""
+    event: dict[str, Any] = {
+        "toolName": "exec",
+        "toolCallId": "call-1",
+        "params": {"command": "ls /tmp/missing"},
+        "result": {"content": [{"type": "text", "text": "refused"}], "details": details},
+    }
+    if error is not None:
+        event["error"] = error
+    return {"hook": "after_tool_call", "event": event, "ctx": {"runId": "r"}}
+
+
+_PATHLAYER_STOP = (
+    "Pathlayer stopped this run (retry: 3x identical failure of 'exec'). "
+    "Do not call more tools: report your progress and what blocked you."
+)
+_PATHLAYER_CAP = (
+    "Pathlayer blocked this call (identical calls in flight: 4 exec call(s) with the same "
+    "arguments already running). This exact call is already running: use its result and "
+    "do not call it again."
+)
+
+
+@pytest.mark.parametrize("reason", [_PATHLAYER_STOP, _PATHLAYER_CAP])
+def test_a_pathlayer_refusal_is_a_gate_refusal(reason: str) -> None:
+    payload = _refused(
+        {"status": "blocked", "deniedReason": "plugin-before-tool-call", "reason": reason},
+        error=reason,
+    )
+
+    [event] = translate_openclaw_event(payload)
+
+    assert event.kind is EventKind.GATE_REFUSAL
+    assert event.metadata["error"] == reason
+    assert event.cost_usd == 0.0
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        # Another plugin's refusal, or OpenClaw's own approval: not Pathlayer's.
+        {"status": "blocked", "deniedReason": "plugin-before-tool-call", "reason": "Denied."},
+        {"status": "blocked", "deniedReason": "plugin-approval", "reason": _PATHLAYER_CAP},
+        {"status": "blocked", "deniedReason": "plugin-before-tool-call"},
+        {"status": "blocked", "deniedReason": "plugin-before-tool-call", "reason": 42},
+        {
+            "status": "completed",
+            "deniedReason": "plugin-before-tool-call",
+            "reason": _PATHLAYER_CAP,
+        },
+        {"exitCode": 1},
+        None,
+        "blocked",
+    ],
+)
+def test_any_other_refusal_or_result_stays_a_tool_call(details: Any) -> None:
+    [event] = translate_openclaw_event(_refused(details, error="failed"))
+
+    assert event.kind is EventKind.TOOL_CALL
+
+
+def test_a_refusal_in_the_agent_output_is_not_trusted() -> None:
+    # Only the runtime's details can mark a refusal: an agent printing the same
+    # words in its command output does not hide a failure from the detectors.
+    payload = _refused({"exitCode": 1}, error=_PATHLAYER_CAP)
+    payload["event"]["result"] = _PATHLAYER_CAP
+
+    [event] = translate_openclaw_event(payload)
+
+    assert event.kind is EventKind.TOOL_CALL
+
+
+def test_a_legacy_run_translates_its_refusals_as_tool_calls() -> None:
+    payload = _refused(
+        {"status": "blocked", "deniedReason": "plugin-before-tool-call", "reason": _PATHLAYER_CAP}
+    )
+
+    [event] = translate_openclaw_event(payload, classify_refusals=False)
+
+    assert event.kind is EventKind.TOOL_CALL
+
+
+def test_a_gate_refusal_reaches_no_action_detector() -> None:
+    payload = _refused(
+        {"status": "blocked", "deniedReason": "plugin-before-tool-call", "reason": _PATHLAYER_CAP},
+        error=_PATHLAYER_CAP,
+    )
+    pipeline = Pipeline([LoopDetector()])
+    for _ in range(12):
+        [event] = translate_openclaw_event(payload)
+        pipeline.process(event)
+
+    assert not pipeline.stopped

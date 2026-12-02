@@ -150,10 +150,13 @@ GATE_ALLOW = "allow"
 # assistant message in parallel, and decides every gate query of the batch
 # before any of them runs: a STOP that needs failures to be observed can never
 # stop such a batch. Four is one below the run of identical actions the default
-# pipeline already stops as a loop: the cap only blocks calls of a batch that
-# would be stopped anyway, so it never adds a STOP of its own (a blocked call
-# comes back as a failed action and is analyzed like any other).
+# pipeline already stops as a loop. The cap never adds a STOP of its own: a
+# blocked call comes back from OpenClaw as a failed action, which the adapter
+# translates as a GATE_REFUSAL event the action detectors ignore.
 DEFAULT_MAX_IDENTICAL_IN_FLIGHT = 4
+# Manifest key pinning, per run, that Pathlayer's own refusals are translated
+# as GATE_REFUSAL events (see _classifies_refusals).
+GATE_REFUSAL_KIND_KEY = "gate_refusal_kind"
 
 # The ``outcome`` of a completed run (see run_outcome).
 OUTCOME_OK = "ok"
@@ -212,6 +215,12 @@ class _ActiveRun:
     # yet: toolCallId -> the plugin's fingerprint of (tool, arguments). Used
     # only by the gate's cap on identical calls in flight; never analyzed.
     in_flight: dict[str, str] = field(default_factory=dict)
+    # Whether a call Pathlayer's gate refused is translated as a GATE_REFUSAL
+    # event, which the action detectors ignore. Pinned per run in the manifest
+    # (``gate_refusal_kind``): a run recorded before that rule analyzed its
+    # refusals as tool calls, and rebuilding it otherwise would diverge from the
+    # decisions it already committed.
+    classify_refusals: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,12 +236,26 @@ def _hook_part(payload: dict[str, Any], key: str) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _classifies_refusals(manifest: dict[str, Any]) -> bool:
+    """Whether a run translates Pathlayer's refusals as GATE_REFUSAL events.
+
+    Only a run whose manifest pins ``gate_refusal_kind`` does: a run recorded
+    with an enforcing gate since Pathlayer 0.1.3. One recorded by 0.1.2 or
+    earlier analyzed its refusals as failed tool calls, and a passive recording
+    has none to classify.
+    """
+    return manifest.get(GATE_REFUSAL_KIND_KEY) is True
+
+
 def _translate_recorded_payload(
-    payload: dict[str, Any], *, internal_lifecycle: bool = False
+    payload: dict[str, Any],
+    *,
+    internal_lifecycle: bool = False,
+    classify_refusals: bool = True,
 ) -> list[ToolEvent]:
     """Translate external OpenClaw hooks and Pathlayer lifecycle records."""
     if payload.get("hook") != _LIFECYCLE_HOOK:
-        return translate_openclaw_event(payload)
+        return translate_openclaw_event(payload, classify_refusals=classify_refusals)
     if not internal_lifecycle:
         # The hook name is reserved for records synthesized by this recorder.
         # Never promote an externally supplied payload into a trusted timeout
@@ -1032,6 +1055,10 @@ class OpenClawRunRecorder:
                 "pathlayer_commit": self._pathlayer_commit,
                 "listener_version": LISTENER_VERSION,
                 "llm_pricing_snapshot": self._pricing_snapshot(),
+                # Only a gate that blocks can refuse a call: a passive recorder
+                # never classifies one, so a payload merely shaped like a
+                # refusal cannot hide a failure from its detectors.
+                GATE_REFUSAL_KIND_KEY: self._enforce,
                 "openclaw_model": _extract_model(payload),
                 "openclaw_provider": _extract_provider(payload),
                 "workspace": _extract_workspace(payload),
@@ -1075,6 +1102,7 @@ class OpenClawRunRecorder:
                 pipeline=pipeline,
                 cost_state=self._initial_cost_state(),
                 session_key=context.session_key,
+                classify_refusals=_classifies_refusals(manifest),
             )
             self._arm_runtime(active)
             self._runs[run_id] = active
@@ -1161,6 +1189,7 @@ class OpenClawRunRecorder:
             started=existing.request_path.is_file(),
             events=events,
             persistence_reported=persistence_reported,
+            classify_refusals=_classifies_refusals(manifest),
             # The replayed events are part of this run's spend: fold them in one
             # batch so the resumed accumulator matches an uninterrupted one.
             cost_state=(
@@ -1258,6 +1287,7 @@ class OpenClawRunRecorder:
             if isinstance(event_id, str) and payloads:
                 proofs_by_event_id.setdefault(event_id, {}).update(payloads)
 
+        classify_refusals = _classifies_refusals(directory.read_manifest())
         sequence = 0
         events: list[ToolEvent] = []
         for line_number, line in enumerate(lines, start=1):
@@ -1283,7 +1313,9 @@ class OpenClawRunRecorder:
                 )
             internal_lifecycle = record.get("internal_lifecycle") is True
             translated = _translate_recorded_payload(
-                record["payload"], internal_lifecycle=internal_lifecycle
+                record["payload"],
+                internal_lifecycle=internal_lifecycle,
+                classify_refusals=classify_refusals,
             )
             if self._config is not None and record["payload"].get("hook") == "llm_output":
                 if (
@@ -1611,7 +1643,9 @@ class OpenClawRunRecorder:
         """
         if payload.get("hook") != AFTER_TOOL_CALL:
             return
-        for offset, event in enumerate(translate_openclaw_event(payload)):
+        for offset, event in enumerate(
+            translate_openclaw_event(payload, classify_refusals=active.classify_refusals)
+        ):
             # Tool-call events never reach runtime_sink ("OpenClaw
             # processes tool hooks itself", see process_payload above), so
             # stamp them here directly instead. Same "is RSS sampling
@@ -1625,7 +1659,13 @@ class OpenClawRunRecorder:
             # pipeline has stopped, detectors never run again, so probing
             # further would only spend the operator's probe cost for a result
             # nothing reads.
-            if self._proof_producer is not None and not active.pipeline.stopped:
+            # A refusal by Pathlayer's own gate is not a step of the agent:
+            # nothing ran, so there is nothing new for a probe to observe.
+            if (
+                self._proof_producer is not None
+                and not active.pipeline.stopped
+                and event.kind is not EventKind.GATE_REFUSAL
+            ):
                 attached = self._proof_producer.attach(event)
                 # A raw-journal replay can never re-derive a live probe
                 # result (nor should it re-invoke the probe -- see

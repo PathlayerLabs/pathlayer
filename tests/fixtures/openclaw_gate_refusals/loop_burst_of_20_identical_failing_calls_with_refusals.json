@@ -1,0 +1,294 @@
+{
+  "label": "loop",
+  "description": "The 2026-12-01 retest: 20 identical failing calls; 16 refusals come back first, then the 4 real failures.",
+  "steps": [
+    "start",
+    {
+      "query": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c5",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c6",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c7",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c8",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c9",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c10",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c11",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c12",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c13",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c14",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c15",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c16",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c17",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c18",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c19",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c5",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c6",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c7",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c8",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c9",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c10",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c11",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c12",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c13",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c14",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c15",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c16",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c17",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c18",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "refusal": "c19",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "result": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "result": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "result": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "result": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "end": true
+    }
+  ]
+}

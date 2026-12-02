@@ -196,10 +196,16 @@ What this does and does not do:
   ```
 
   Four is one below the run of identical actions the default pipeline already
-  stops as a loop. A blocked call comes back from OpenClaw as a failed action
-  and is analyzed like any other, so a batch the cap cuts is one the loop
-  detector stops anyway: the cap prevents the extra calls from running, it
-  adds no STOP of its own.
+  stops as a loop. A call Pathlayer blocked (by the cap or after a STOP) comes
+  back from OpenClaw as a failed action; Pathlayer records it in the trace as a
+  `gate_refusal` event and keeps it in the report and the proof ledger, but
+  the action detectors (loop, retry, no_progress) ignore it: they judge only
+  what the agent's calls did. The cap
+  prevents the extra calls from running, it adds no STOP of its own: a burst
+  whose calls succeed runs on, and one whose calls fail is stopped on their own
+  failures (labeled scenarios in `tests/fixtures/openclaw_gate_refusals/`).
+  In 0.1.2 and earlier, the refusals were analyzed as failures, so three of them stopped
+  the run even when every call that ran succeeded.
   On OpenAI-compatible APIs, `params.parallel_tool_calls: false` on the model
   in OpenClaw's config also prevents parallel batches. OpenClaw 2026.10.10 and
   later also has its own `repeated_tool_error` guard.

@@ -38,6 +38,7 @@ from pathlayer.adapters.openclaw_lifecycle import (
     LLM_OUTPUT,
     extract_openclaw_context,
     extract_openclaw_run_id,
+    is_pathlayer_refusal,
 )
 from pathlayer.events import EventKind, ToolEvent
 from pathlayer.pricing import ModelPrice, cost_of, resolve_price
@@ -55,11 +56,19 @@ SOURCE = "openclaw"
 DEFAULT_PORT = 8787
 
 
-def translate_openclaw_event(payload: Any) -> list[ToolEvent]:
+def translate_openclaw_event(payload: Any, *, classify_refusals: bool = True) -> list[ToolEvent]:
     """Translate one OpenClaw ``after_tool_call`` payload into ``ToolEvent``s.
 
     ``payload`` is whatever the reference plugin POSTs for a single hook
     firing: ``{"hook": <hook name>, "event": {...}, "ctx": {...}}``.
+
+    A call Pathlayer's own gate refused (see
+    :func:`~pathlayer.adapters.openclaw_lifecycle.is_pathlayer_refusal`) becomes
+    an ``EventKind.GATE_REFUSAL`` event, which the action detectors ignore: the
+    refusal is Pathlayer's doing, not the agent's, and counting it as a failed
+    call let a burst capped by the gate STOP a healthy run. ``classify_refusals``
+    is false only to rebuild a run recorded before that rule (Pathlayer 0.1.2
+    and earlier), whose refusals the pipeline already analyzed as tool calls.
 
     Raises ``ValueError`` on a structurally invalid ``after_tool_call``
     payload (missing/falsy ``toolName``, or a non-object ``payload``).
@@ -101,7 +110,11 @@ def translate_openclaw_event(payload: Any) -> list[ToolEvent]:
             tool=str(event["toolName"]),
             args=dict(params),
             result=event.get("result"),
-            kind=EventKind.TOOL_CALL,
+            kind=(
+                EventKind.GATE_REFUSAL
+                if classify_refusals and is_pathlayer_refusal(event)
+                else EventKind.TOOL_CALL
+            ),
             run_id=extract_openclaw_run_id(payload),
             metadata=metadata,
         )
