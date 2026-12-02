@@ -24,19 +24,24 @@ recorder and :func:`~pathlayer.config.build_pipeline` also wire the retry
 detector, so a run stopped live on three identical failures replays without a
 STOP here. To reproduce a live verdict, replay with the production pipeline:
 ``replay_trace(trace, pipeline=build_pipeline(config))``, or
-``pathlayer-replay --production`` (optionally ``--config PATH``). The command
-always prints which pipeline it used.
+``pathlayer-replay --production`` (optionally ``--config PATH``; otherwise the
+config is found like the OpenClaw listener's: ``$PATHLAYER_CONFIG``, then
+``.pathlayer/config.*``). The command always prints which pipeline and which
+config it used. With the default policy ladder the only action is STOP, so
+"intervened" there is the recorder's ``stopped``; a config that enables lower
+tiers (WARN...) also counts those as interventions.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from pathlayer.config import ConfigError, build_pipeline, load_config
+from pathlayer.config import ConfigError, _discover, build_pipeline, load_config
 from pathlayer.detectors.base import Detector, Signal
 from pathlayer.detectors.loop import LoopDetector
 from pathlayer.detectors.no_progress import NoProgressDetector
@@ -303,6 +308,25 @@ HARNESS_PIPELINE = (
 PRODUCTION_PIPELINE = (
     "pipeline: production, built from the Pathlayer config ({source}) like the OpenClaw recorder's."
 )
+# The environment variable the OpenClaw listener reads its config path from
+# (pathlayer.adapters.openclaw_cli.CONFIG_ENV): --production resolves the
+# config in the same order, so a replay never uses another config silently.
+CONFIG_ENV = "PATHLAYER_CONFIG"
+
+
+def _config_source(explicit: str | None) -> str | None:
+    """The config file --production loads, in the listener's order, or None.
+
+    ``--config``, else ``$PATHLAYER_CONFIG``, else ``.pathlayer/config.*`` in
+    the working directory; ``None`` means the built-in defaults.
+    """
+    if explicit is not None:
+        return explicit
+    from_env = os.environ.get(CONFIG_ENV)
+    if from_env:
+        return from_env
+    discovered = _discover(Path.cwd())
+    return str(discovered) if discovered is not None else None
 
 
 # Subdirectories that are NOT part of the curated pipeline corpus and must not
@@ -363,8 +387,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         metavar="PATH",
         help=(
-            "Pathlayer config for --production (default: .pathlayer/config.* in the "
-            "working directory, else the built-in defaults)"
+            f"Pathlayer config for --production (default: ${CONFIG_ENV}, else "
+            ".pathlayer/config.* in the working directory, else the built-in "
+            "defaults: the OpenClaw listener's order)"
         ),
     )
     args = parser.parse_args(argv)
@@ -373,7 +398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.production:
         try:
-            config = load_config(args.config)
+            source = _config_source(args.config)
+            config = load_config(source)
             if args.stop_threshold is not None:
                 config = replace(
                     config, policy=replace(config.policy, stop_threshold=args.stop_threshold)
@@ -381,8 +407,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             build_pipeline(config)  # reject an invalid config before replaying
         except ConfigError as exc:
             parser.error(f"invalid Pathlayer config: {exc}")
-        source = args.config if args.config is not None else "discovered or built-in defaults"
-        header = PRODUCTION_PIPELINE.format(source=source)
+        header = PRODUCTION_PIPELINE.format(
+            source=source if source is not None else "built-in defaults"
+        )
         report = score(load_traces(args.path), pipeline_factory=lambda: build_pipeline(config))
     else:
         policy: Policy | None = None

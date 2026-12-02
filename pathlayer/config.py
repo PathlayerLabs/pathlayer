@@ -807,7 +807,10 @@ def _load_yaml(text: str) -> Any:
 
 
 def _parse_file(path: Path) -> Any:
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read config {path}: {exc}") from exc
     suffix = path.suffix.lower()
     if suffix == ".json":
         try:

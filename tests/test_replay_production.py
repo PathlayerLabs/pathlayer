@@ -122,6 +122,14 @@ def test_score_builds_one_pipeline_per_trace() -> None:
     assert report.true_negatives == 2
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # --production discovers a config like the listener: keep a developer's own
+    # $PATHLAYER_CONFIG or .pathlayer/config.* out of these tests.
+    monkeypatch.delenv("PATHLAYER_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
 def _dump(tmp_path: Path) -> Path:
     _, trace = _record(tmp_path / "run", [_FAIL] * 3)
     from pathlayer.validation.traces import dump_trace
@@ -143,7 +151,8 @@ def test_the_command_says_which_pipeline_it_used(
 
     assert main(["--production", str(path)]) == 0
     production = capsys.readouterr().out
-    assert production.startswith("pipeline: production")
+    assert production.splitlines()[0].startswith("pipeline: production")
+    assert "(built-in defaults)" in production.splitlines()[0]
     assert "loop: 1/1 intervened" in production
 
 
@@ -185,3 +194,61 @@ def test_the_command_rejects_a_missing_config(
         main(["--production", "--config", str(tmp_path / "absent.json"), str(tmp_path)])
 
     assert "invalid Pathlayer config" in capsys.readouterr().err
+
+
+def _no_retry_config(directory: Path) -> Path:
+    path = directory / "noretry.json"
+    path.write_text('{"detectors": {"retry": {"enabled": false}}}', encoding="utf-8")
+    return path
+
+
+def test_the_command_finds_the_config_like_the_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The listener reads $PATHLAYER_CONFIG before discovery: a replay that
+    # skipped it would decide with another config than the live run did.
+    path = _dump(tmp_path)
+    config = _no_retry_config(tmp_path)
+    monkeypatch.setenv("PATHLAYER_CONFIG", str(config))
+
+    assert main(["--production", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert str(config) in out.splitlines()[0]
+    assert "loop: 0/1 intervened" in out
+
+    # Setting the variable never turns the harness mode into an error.
+    assert main([str(path)]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == HARNESS_PIPELINE
+
+
+def test_the_command_names_a_discovered_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _dump(tmp_path)
+    (tmp_path / ".pathlayer").mkdir()
+    discovered = tmp_path / ".pathlayer" / "config.json"
+    discovered.write_text('{"detectors": {"retry": {"enabled": false}}}', encoding="utf-8")
+
+    assert main(["--production", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert str(discovered) in out.splitlines()[0]
+    assert "loop: 0/1 intervened" in out
+
+
+@pytest.mark.parametrize("kind", ["directory", "not utf-8"])
+def test_an_unreadable_config_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    if kind == "directory":
+        config = tmp_path / "config.json"
+        config.mkdir()
+    else:
+        config = tmp_path / "config.json"
+        config.write_bytes(b"\xff\xfe{}")
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--production", "--config", str(config), str(tmp_path)])
+
+    assert exit_info.value.code == 2
+    assert "cannot read config" in capsys.readouterr().err

@@ -810,6 +810,13 @@ pathlayer-replay --production /var/lib/pathlayer/runs/RUN_ID/trace.json
 pathlayer-replay --production --config /etc/pathlayer/config.yaml /var/lib/pathlayer/runs/RUN_ID/trace.json
 ```
 
+Without `--config`, the config is found like the listener's:
+`$PATHLAYER_CONFIG`, then `.pathlayer/config.*` in the working directory, then
+the built-in defaults. The first line of the output names the file used.
+With the default policy only STOP is an action, so "intervened" matches the
+recorder's `stopped`; if your config enables lower tiers (WARN...), those count
+as interventions too.
+
 From Python:
 
 ```bash
