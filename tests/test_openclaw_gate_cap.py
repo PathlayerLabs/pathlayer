@@ -31,6 +31,7 @@ from pathlayer.adapters.openclaw_recorder import (
     OpenClawRunRecorder,
 )
 from pathlayer.adapters.openclaw_report import build_run_report
+from pathlayer.adapters.openclaw_resume import build_resume_dossier
 from pathlayer.adapters.openclaw_run_store import RunDirectory, RunStore
 from pathlayer.events import EventKind
 from pathlayer.validation.replay import replay_trace
@@ -118,7 +119,16 @@ def _play(recorder: OpenClawRunRecorder, steps: list[Any]) -> list[dict[str, Any
                 "toolName": step["tool"],
                 "toolCallId": step["result"],
                 "params": step["params"],
-                "result": "error" if "error" in step else "ok",
+                # Shaped like OpenClaw's exec result, so the proof ledger
+                # reads a real outcome from it.
+                "result": {
+                    "content": [{"type": "text", "text": "output"}],
+                    "details": {
+                        "status": "failed" if "error" in step else "completed",
+                        "exitCode": 1 if "error" in step else 0,
+                        "cwd": "/work",
+                    },
+                },
                 "runId": _RUN,
             }
             if "error" in step:
@@ -490,3 +500,30 @@ def test_no_proof_probe_runs_on_a_refusal(tmp_path: Path) -> None:
     _play(recorder, steps)
 
     assert attached == ["c0"]
+
+
+def test_the_ledger_and_the_dossier_never_count_refusals_as_failures(tmp_path: Path) -> None:
+    # #89: the cap's 16 refusals of a healthy burst were listed as 16 failed
+    # calls in the proof ledger and the resume dossier.
+    path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "openclaw_gate_refusals"
+        / "healthy_burst_of_20_identical_succeeding_calls.json"
+    )
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+
+    _play(recorder, json.loads(path.read_text(encoding="utf-8"))["steps"])
+
+    dossier = build_resume_dossier(_run(tmp_path))
+    ledger = {
+        column: [(entry["statement"], entry["count"]) for entry in entries]
+        for column, entries in dossier["proof_ledger"].items()
+        if isinstance(entries, list)
+    }
+    assert ledger["failed"] == []
+    assert ledger["proven"] == [("`echo ok` exited 0", 4)]
+    assert ledger["unproven"] == [("`echo ok` not run: blocked by Pathlayer", 16)]
+    [group] = dossier["attempts"]["groups"]
+    assert (group["calls"], group["blocked"], group["failed"]) == (20, 16, 0)

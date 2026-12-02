@@ -35,7 +35,11 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from pathlayer.adapters.openclaw_facts import FactKind, OpenClawFact, extract_facts
+from pathlayer.adapters.openclaw_facts import (
+    OpenClawFact,
+    extract_facts,
+    ledger_status,
+)
 from pathlayer.adapters.openclaw_lifecycle import AGENT_END, attempt_end_error
 from pathlayer.adapters.openclaw_readable import (
     clock_text,
@@ -457,19 +461,6 @@ def _received_at(raw: Sequence[Mapping[str, Any]]) -> dict[int, str]:
     return times
 
 
-def _fact_status(fact: OpenClawFact) -> str:
-    if fact.kind is FactKind.COMMAND_BACKGROUNDED:
-        return LEDGER_UNPROVEN
-    if fact.kind in {
-        FactKind.COMMAND_SUCCEEDED,
-        FactKind.FILE_WRITTEN,
-        FactKind.FILE_EDITED,
-        FactKind.FILE_READ,
-    }:
-        return LEDGER_PROVEN
-    return LEDGER_FAILED
-
-
 def _attempts(
     gate_records: Sequence[Mapping[str, Any]],
     facts: Sequence[OpenClawFact],
@@ -484,7 +475,7 @@ def _attempts(
     failed_ids = {
         fact.tool_call_id
         for fact in facts
-        if fact.tool_call_id is not None and _fact_status(fact) == LEDGER_FAILED
+        if fact.tool_call_id is not None and ledger_status(fact) == LEDGER_FAILED
     }
     groups: dict[tuple[str, str | None], dict[str, Any]] = {}
     if gate_records:
@@ -527,7 +518,7 @@ def _attempts(
                 },
             )
             group["calls"] += 1
-            group["failed"] += int(_fact_status(fact) == LEDGER_FAILED)
+            group["failed"] += int(ledger_status(fact) == LEDGER_FAILED)
             at = received.get(fact.sequence)
             group["first_at"] = group["first_at"] or at
             group["last_at"] = at or group["last_at"]
@@ -547,7 +538,7 @@ def _attempts(
 
 def _last_clean_call(facts: Sequence[OpenClawFact], times: Mapping[int, str]) -> dict[str, Any]:
     for fact in reversed(facts):
-        if _fact_status(fact) == LEDGER_PROVEN:
+        if ledger_status(fact) == LEDGER_PROVEN:
             return {
                 "status": OBSERVED,
                 "event_id": fact.event_id,
