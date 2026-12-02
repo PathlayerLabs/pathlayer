@@ -36,6 +36,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from pathlayer.adapters.openclaw_facts import (
+    NOT_RUN_BY_PATHLAYER,
     OpenClawFact,
     extract_facts,
     ledger_status,
@@ -251,7 +252,7 @@ _TEMPLATES: dict[str, tuple[str, tuple[str, ...]]] = {
 
 _ALWAYS = (
     "Anything under 'unproven' in the proof ledger is not observed: check it by hand "
-    "before relying on it.",
+    "before relying on it. A call Pathlayer blocked never ran: there is nothing to check.",
 )
 
 
@@ -681,13 +682,20 @@ def _summary(dossier: Mapping[str, Any]) -> list[str]:
         column: sum(entry["count"] for entry in ledger[column])
         for column in (LEDGER_PROVEN, LEDGER_FAILED, LEDGER_UNPROVEN)
     }
+    # A call Pathlayer blocked is already counted as blocked: it never ran, so
+    # it is nothing left to verify either.
+    counts[LEDGER_UNPROVEN] -= sum(
+        entry["count"]
+        for entry in ledger[LEDGER_UNPROVEN]
+        if str(entry.get("statement", "")).endswith(NOT_RUN_BY_PATHLAYER)
+    )
     after = why.get("tool_calls_after_stop")
     ran_after = f"; {after} call(s) ran after the stop decision" if after else ""
     return [
         f"{why['headline']}{when}{detail}.",
         f"{counts[LEDGER_PROVEN]} proven, {counts[LEDGER_FAILED]} failed, "
         f"{counts[LEDGER_UNPROVEN]} unproven fact(s); {blocked} call(s) blocked by "
-        f"Pathlayer{ran_after}.",
+        f"Pathlayer (not run){ran_after}.",
         f"Decision needed: {dossier['options']['decision']}.",
     ]
 
@@ -909,7 +917,8 @@ def render_resume_markdown(dossier: Mapping[str, Any]) -> str:
                 "",
                 "Observed facts, not a verdict on the task. Proven: the call's own result shows "
                 "it was done (a command exited 0, a file was written or read). Failed: its "
-                "result shows it was not. Unproven: its result says neither.",
+                "result shows it was not. Unproven: its result says neither, or Pathlayer "
+                "blocked the call so it never ran.",
             ]
         )
         for column in columns:

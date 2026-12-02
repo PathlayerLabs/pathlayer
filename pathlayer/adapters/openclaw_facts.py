@@ -476,6 +476,12 @@ def _contract_entries(records: list[Mapping[str, Any]]) -> list[LedgerEntry]:
     return entries
 
 
+# How the ledger words a call Pathlayer's gate refused (it never ran). The
+# command before it is the agent's; this suffix is always Pathlayer's own text,
+# and in the unproven column nothing else ends with it.
+NOT_RUN_BY_PATHLAYER = " not run: blocked by Pathlayer"
+
+
 def ledger_status(fact: OpenClawFact) -> str:
     """The ledger column a fact belongs to: proven, failed or unproven.
 
@@ -555,7 +561,7 @@ def _statement(fact: OpenClawFact, usual_cwd: str | None = None) -> str:
     if fact.kind is FactKind.CALL_BLOCKED:
         what = command if detail.get("command") else f"{tool} call"
         if detail.get("by_pathlayer"):
-            return f"{what} not run: blocked by Pathlayer"
+            return f"{what}{NOT_RUN_BY_PATHLAYER}"
         denied = _inline(detail.get("denied_reason") or "no reason given")
         return f"{what} denied by OpenClaw ({denied})"
     return f"{tool} failed: {_inline(detail.get('error'))}"

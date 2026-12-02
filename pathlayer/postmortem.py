@@ -863,9 +863,10 @@ class LedgerEntry:
     """One line of a proof ledger: an observed fact, how often, and where.
 
     ``status`` is :data:`LEDGER_PROVEN` (the runtime observed it done, e.g. a
-    command exited 0), :data:`LEDGER_FAILED` (the runtime observed it fail or
-    refused it) or :data:`LEDGER_UNPROVEN` (nothing observable says how it
-    ended). ``sequences`` are the raw journal records the entry rests on.
+    command exited 0), :data:`LEDGER_FAILED` (the runtime observed it fail, or
+    OpenClaw or another plugin refused it) or :data:`LEDGER_UNPROVEN` (nothing
+    observable says how it ended, or Pathlayer's own gate refused it, so it
+    never ran). ``sequences`` are the raw journal records the entry rests on.
     """
 
     status: str

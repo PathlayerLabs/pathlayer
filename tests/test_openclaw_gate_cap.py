@@ -31,7 +31,7 @@ from pathlayer.adapters.openclaw_recorder import (
     OpenClawRunRecorder,
 )
 from pathlayer.adapters.openclaw_report import build_run_report
-from pathlayer.adapters.openclaw_resume import build_resume_dossier
+from pathlayer.adapters.openclaw_resume import build_resume_dossier, render_resume_markdown
 from pathlayer.adapters.openclaw_run_store import RunDirectory, RunStore
 from pathlayer.events import EventKind
 from pathlayer.validation.replay import replay_trace
@@ -527,3 +527,11 @@ def test_the_ledger_and_the_dossier_never_count_refusals_as_failures(tmp_path: P
     assert ledger["unproven"] == [("`echo ok` not run: blocked by Pathlayer", 16)]
     [group] = dossier["attempts"]["groups"]
     assert (group["calls"], group["blocked"], group["failed"]) == (20, 16, 0)
+    # The refused calls are counted once, as blocked: nothing left to verify.
+    assert dossier["summary"][1] == (
+        "4 proven, 0 failed, 0 unproven fact(s); 16 call(s) blocked by Pathlayer (not run)."
+    )
+    markdown = render_resume_markdown(dossier)
+    assert "`echo ok` not run: blocked by Pathlayer" in markdown
+    assert "or Pathlayer blocked the call so it never ran" in markdown
+    assert "A call Pathlayer blocked never ran: there is nothing to check." in markdown
