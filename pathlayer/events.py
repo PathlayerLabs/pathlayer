@@ -34,6 +34,14 @@ class EventKind(str, Enum):
     # by a run-aware runtime sink when the configured hard limit expires.
     RUN_START = "run_start"
     RUN_TIMEOUT = "run_timeout"
+    # A tool call Pathlayer's own gate refused (the OpenClaw recorder's cap on
+    # identical calls in flight, or a stopped run). OpenClaw reports the
+    # refusal back as a failed ``after_tool_call``; it is a fact about
+    # Pathlayer, not about the agent. Action detectors (loop/retry/no_progress)
+    # ignore it via their ``event_kinds`` filter, so a refusal can never count
+    # as a failure of the agent and trigger a STOP of its own; ``cost_usd``
+    # stays 0.0. The event is still recorded, like every other kind.
+    GATE_REFUSAL = "gate_refusal"
 
 
 # Stable name of the Pathlayer progress-summary tool. The adapter keys

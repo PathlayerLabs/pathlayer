@@ -11,6 +11,7 @@ recorder answers it and never records it. ``before_compaction`` and
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -50,6 +51,39 @@ class OpenClawContext:
 
 def _as_dict(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
+
+
+# What OpenClaw writes in ``result.details.deniedReason`` when a plugin's
+# ``before_tool_call`` hook refused the call.
+PLUGIN_REFUSAL = "plugin-before-tool-call"
+# Every refusal reason Pathlayer's gate returns starts with this word.
+PATHLAYER_REFUSAL_PREFIX = "Pathlayer "
+
+
+def is_pathlayer_refusal(event: Any) -> bool:
+    """True when an ``after_tool_call`` event reports a call Pathlayer refused.
+
+    OpenClaw reports a call a plugin refused as ``result.details = {status:
+    "blocked", deniedReason: "plugin-before-tool-call", reason: <the plugin's
+    reason>}``. The runtime writes these fields, never the agent; the reason is
+    the one Pathlayer's gate returned, which always starts with
+    ``"Pathlayer "``. A refusal by any other plugin or by OpenClaw itself (an
+    exec approval denied, for instance) is not Pathlayer's, and stays a failure
+    of the call.
+    """
+    if not isinstance(event, Mapping):
+        return False
+    result = event.get("result")
+    details = result.get("details") if isinstance(result, Mapping) else None
+    if not isinstance(details, Mapping):
+        return False
+    reason = details.get("reason")
+    return (
+        details.get("status") == "blocked"
+        and details.get("deniedReason") == PLUGIN_REFUSAL
+        and isinstance(reason, str)
+        and reason.startswith(PATHLAYER_REFUSAL_PREFIX)
+    )
 
 
 def extract_openclaw_context(payload: Any) -> OpenClawContext:

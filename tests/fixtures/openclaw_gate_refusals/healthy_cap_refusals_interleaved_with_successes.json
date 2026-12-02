@@ -1,0 +1,304 @@
+{
+  "label": "healthy",
+  "description": "The same burst with refusals and successes interleaved, then one more distinct call.",
+  "steps": [
+    "start",
+    {
+      "query": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c5",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c6",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c7",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c8",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c9",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c10",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c11",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c12",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c13",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c14",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c15",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c16",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c17",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c18",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c19",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "result": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c5",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c6",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c7",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c8",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "result": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c9",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c10",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c11",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c12",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "result": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c13",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c14",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c15",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c16",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "result": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c17",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c18",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "refusal": "c19",
+      "tool": "exec",
+      "params": {
+        "command": "echo ok"
+      }
+    },
+    {
+      "query": "c20",
+      "tool": "exec",
+      "params": {
+        "command": "cat out.txt"
+      }
+    },
+    {
+      "result": "c20",
+      "tool": "exec",
+      "params": {
+        "command": "cat out.txt"
+      }
+    },
+    {
+      "end": true
+    }
+  ]
+}

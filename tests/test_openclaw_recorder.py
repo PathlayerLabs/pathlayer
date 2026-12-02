@@ -735,8 +735,8 @@ def test_reattach_translation_divergence_interrupts_and_poisons_scope(
     raw_before = run.raw_events_path.read_text(encoding="utf-8")
     original_translate = recorder_module.translate_openclaw_event
 
-    def changed_translation(payload: dict[str, Any]) -> list[ToolEvent]:
-        events = original_translate(payload)
+    def changed_translation(payload: dict[str, Any], **kwargs: Any) -> list[ToolEvent]:
+        events = original_translate(payload, **kwargs)
         for event in events:
             event.tool = f"changed-{event.tool}"
         return events

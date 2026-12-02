@@ -25,14 +25,24 @@ from typing import Any
 import pytest
 
 from pathlayer.adapters import openclaw_cli
+from pathlayer.adapters.openclaw_facts import FactKind, extract_facts
 from pathlayer.adapters.openclaw_recorder import (
     DEFAULT_MAX_IDENTICAL_IN_FLIGHT,
     OpenClawRunRecorder,
 )
 from pathlayer.adapters.openclaw_report import build_run_report
 from pathlayer.adapters.openclaw_run_store import RunDirectory, RunStore
+from pathlayer.events import EventKind
+from pathlayer.validation.replay import replay_trace
+from pathlayer.validation.traces import load_trace
 
 _SCENARIOS = sorted((Path(__file__).parent / "fixtures" / "openclaw_gate").glob("*.json"))
+# Scenarios that send the gate's refusals back, as OpenClaw does. Their label is
+# about the run, not the cap: ``healthy`` must never be stopped, ``loop`` must
+# be, on the agent's own failures. The cap may refuse calls in either.
+_REFUSAL_SCENARIOS = sorted(
+    (Path(__file__).parent / "fixtures" / "openclaw_gate_refusals").glob("*.json")
+)
 _RUN = "run-a"
 _CTX = {"runId": _RUN, "sessionKey": "sess-1", "agentId": "agent-1"}
 
@@ -44,9 +54,42 @@ def _digest(tool: str, params: dict[str, Any]) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def _refusal(step: dict[str, Any], reason: str) -> dict[str, Any]:
+    """The ``after_tool_call`` OpenClaw sends for a call a plugin refused.
+
+    Shape copied from a real OpenClaw 2026.7.1 run (Kropemann's 2026-11-03 retry
+    loop, the call blocked after the STOP): the reason in ``error``, in the text
+    content and in ``details``.
+    """
+    return {
+        "hook": "after_tool_call",
+        "event": {
+            "toolName": step["tool"],
+            "toolCallId": step["refusal"],
+            "params": step["params"],
+            "runId": _RUN,
+            "error": reason,
+            "result": {
+                "content": [{"type": "text", "text": reason}],
+                "details": {
+                    "status": "blocked",
+                    "deniedReason": "plugin-before-tool-call",
+                    "reason": reason,
+                },
+            },
+        },
+        "ctx": _CTX,
+    }
+
+
 def _play(recorder: OpenClawRunRecorder, steps: list[Any]) -> list[dict[str, Any] | None]:
-    """Feed one scenario; return the gate's answer to each query, in order."""
+    """Feed one scenario; return the gate's answer to each query, in order.
+
+    A ``refusal`` step sends back, as OpenClaw does, the refusal the gate
+    returned for that call.
+    """
     answers: list[dict[str, Any] | None] = []
+    by_call: dict[str, dict[str, Any] | None] = {}
     for step in steps:
         if step == "start":
             recorder.process_payload({"hook": "before_agent_run", "event": {}, "ctx": _CTX})
@@ -61,11 +104,15 @@ def _play(recorder: OpenClawRunRecorder, steps: list[Any]) -> list[dict[str, Any
                 "runId": _RUN,
                 "paramsDigest": _digest(step["tool"], step["params"]),
             }
-            answers.append(
-                recorder.tool_call_decision(
-                    {"hook": "before_tool_call", "event": event, "ctx": _CTX}
-                )
+            answer = recorder.tool_call_decision(
+                {"hook": "before_tool_call", "event": event, "ctx": _CTX}
             )
+            answers.append(answer)
+            by_call[step["query"]] = answer
+        elif "refusal" in step:
+            answer = by_call[step["refusal"]]
+            assert answer is not None, f"{step['refusal']} was not refused"
+            recorder.process_payload(_refusal(step, answer["blockReason"]))
         else:
             event = {
                 "toolName": step["tool"],
@@ -257,3 +304,146 @@ def test_a_batch_the_cap_blocks_is_one_the_loop_detector_stops_anyway(tmp_path: 
     recorder.startup()
     _play(recorder, steps)
     assert _run(tmp_path).read_manifest()["stopped"] is True
+
+
+def test_the_refusal_scenarios_cover_both_labels() -> None:
+    labels = [json.loads(path.read_text(encoding="utf-8"))["label"] for path in _REFUSAL_SCENARIOS]
+    assert labels.count("healthy") >= 3
+    assert labels.count("loop") >= 1
+    assert set(labels) == {"healthy", "loop"}
+
+
+@pytest.mark.parametrize("path", _REFUSAL_SCENARIOS, ids=lambda path: path.stem)
+def test_refusals_never_stop_a_run_on_their_own(tmp_path: Path, path: Path) -> None:
+    # The 2026-12-01 retest: the 16 refusals of a capped burst came back as 16
+    # identical failures and the retry detector stopped the run on them, even
+    # when every call that ran succeeded.
+    scenario = json.loads(path.read_text(encoding="utf-8"))
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+
+    answers = _play(recorder, scenario["steps"])
+
+    assert _cap_blocks(answers) > 0
+    manifest = _run(tmp_path).read_manifest()
+    reason = manifest["health_reason"] or ""
+    assert "Pathlayer blocked" not in reason
+    if scenario["label"] == "healthy":
+        assert manifest["stopped"] is False, reason
+    else:
+        assert manifest["stopped"] is True
+        assert reason.startswith("pathlayer stopped: retry:")
+        assert "No such file or directory" in reason
+
+
+def test_refusals_stay_recorded_as_gate_refusals(tmp_path: Path) -> None:
+    path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "openclaw_gate_refusals"
+        / "healthy_burst_of_20_identical_succeeding_calls.json"
+    )
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+
+    _play(recorder, json.loads(path.read_text(encoding="utf-8"))["steps"])
+
+    run = _run(tmp_path)
+    assert run.read_manifest()["gate_refusal_kind"] is True
+    kinds = [event.kind for event in load_trace(run.trace_path).events]
+    assert kinds == [EventKind.GATE_REFUSAL] * 16 + [EventKind.TOOL_CALL] * 4
+    report = build_run_report(run)
+    assert report.tool_call_gate is not None
+    assert len(report.tool_call_gate.blocked) == 16
+    facts = extract_facts(
+        json.loads(line) for line in run.raw_events_path.read_text(encoding="utf-8").splitlines()
+    )
+    blocked = [fact for fact in facts if fact.kind is FactKind.CALL_BLOCKED]
+    assert len(blocked) == 16
+    assert all(fact.detail["by_pathlayer"] is True for fact in blocked)
+
+
+def test_an_offline_replay_does_not_stop_a_capped_healthy_burst(tmp_path: Path) -> None:
+    # trace.json carries each event's kind, so pathlayer-replay ignores the
+    # refusals too. (Its default detectors are not the recorder's: it only
+    # checks here that the refusals add no STOP of their own.)
+    path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "openclaw_gate_refusals"
+        / "healthy_burst_of_20_identical_succeeding_calls.json"
+    )
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+
+    _play(recorder, json.loads(path.read_text(encoding="utf-8"))["steps"])
+
+    result = replay_trace(load_trace(_run(tmp_path).trace_path))
+    assert result.intervened is False
+    assert result.events_processed == 20
+
+
+def test_a_resumed_run_rebuilds_its_refusals_identically(tmp_path: Path) -> None:
+    path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "openclaw_gate_refusals"
+        / "healthy_burst_of_20_identical_succeeding_calls.json"
+    )
+    steps = json.loads(path.read_text(encoding="utf-8"))["steps"]
+    end = steps.index({"end": True})
+    first = OpenClawRunRecorder(tmp_path, enforce=True)
+    first.startup()
+    # Every query and refusal, then the listener restarts (no startup sweep)
+    # before the four successes and the end arrive.
+    _play(first, steps[: end - 4])
+
+    resumed = OpenClawRunRecorder(tmp_path, enforce=True)
+    _play(resumed, steps[end - 4 :])
+
+    manifest = _run(tmp_path).read_manifest()
+    assert manifest["status"] == "completed"
+    assert manifest["stopped"] is False
+
+
+def test_a_run_recorded_before_the_rule_keeps_its_refusals_as_tool_calls(
+    tmp_path: Path,
+) -> None:
+    # A run started by Pathlayer 0.1.2: no gate_refusal_kind in its manifest,
+    # and its refusals were analyzed as failed tool calls. A listener that
+    # resumes it must rebuild exactly those decisions, not reinterpret them.
+    first = OpenClawRunRecorder(tmp_path, enforce=True)
+    first.startup()
+    steps: list[Any] = [
+        "start",
+        *[{"query": f"c{i}", "tool": "exec", "params": {"command": "ls"}} for i in range(7)],
+    ]
+    _play(first, steps)
+    run = _run(tmp_path)
+    manifest = run.read_manifest()
+    del manifest["gate_refusal_kind"]
+    run.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    first._runs[_RUN].classify_refusals = False
+    refusals = [{"refusal": f"c{i}", "tool": "exec", "params": {"command": "ls"}} for i in (4, 5)]
+    # _play needs the gate's answers: replay the queries' refusals from a fresh map.
+    for step in refusals:
+        reason = (
+            "Pathlayer blocked this call (identical calls in flight: 4 exec call(s) with "
+            "the same arguments already running). This exact call is already running: "
+            "use its result and do not call it again."
+        )
+        first.process_payload(_refusal(step, reason))
+
+    resumed = OpenClawRunRecorder(tmp_path, enforce=True)
+    resumed.process_payload(
+        _refusal({"refusal": "c6", "tool": "exec", "params": {"command": "ls"}}, reason)
+    )
+    resumed.process_payload({"hook": "agent_end", "event": {"success": True}, "ctx": _CTX})
+
+    manifest = run.read_manifest()
+    assert manifest["status"] == "completed"
+    assert "gate_refusal_kind" not in manifest
+    kinds = [event.kind for event in load_trace(run.trace_path).events]
+    assert kinds == [EventKind.TOOL_CALL] * 3
+    # Exactly what 0.1.2 decided: three identical refusals, one retry STOP.
+    assert manifest["stopped"] is True

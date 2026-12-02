@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from pathlayer.adapters.openclaw_lifecycle import AFTER_TOOL_CALL
+from pathlayer.adapters.openclaw_lifecycle import AFTER_TOOL_CALL, is_pathlayer_refusal
 from pathlayer.postmortem import (
     LEDGER_FAILED,
     LEDGER_PROVEN,
@@ -165,9 +165,7 @@ def _fact(event: Mapping[str, Any], sequence: int) -> OpenClawFact | None:
                 "command_sha256": _sha256(command) if isinstance(command, str) else None,
                 "denied_reason": denied if isinstance(denied, str) else None,
                 "reason": _clip(reason) if isinstance(reason, str) else None,
-                "by_pathlayer": details.get("deniedReason") == "plugin-before-tool-call"
-                and isinstance(reason, str)
-                and reason.startswith("Pathlayer "),
+                "by_pathlayer": is_pathlayer_refusal(event),
             },
         )
     if tool == "exec":
