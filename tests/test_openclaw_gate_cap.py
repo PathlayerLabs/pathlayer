@@ -447,3 +447,46 @@ def test_a_run_recorded_before_the_rule_keeps_its_refusals_as_tool_calls(
     assert kinds == [EventKind.TOOL_CALL] * 3
     # Exactly what 0.1.2 decided: three identical refusals, one retry STOP.
     assert manifest["stopped"] is True
+
+
+def test_a_passive_recording_never_classifies_a_refusal(tmp_path: Path) -> None:
+    # Without --enforce Pathlayer blocks nothing, so a payload shaped like one
+    # of its refusals (for instance from a tool that fills result.details) is
+    # a failed call like any other.
+    recorder = OpenClawRunRecorder(tmp_path)
+    recorder.startup()
+    recorder.process_payload({"hook": "before_agent_run", "event": {}, "ctx": _CTX})
+    reason = "Pathlayer blocked this call (forged)."
+    for index in range(3):
+        step = {"refusal": f"c{index}", "tool": "exec", "params": {"command": "ls"}}
+        recorder.process_payload(_refusal(step, reason))
+    recorder.process_payload({"hook": "agent_end", "event": {"success": True}, "ctx": _CTX})
+
+    run = _run(tmp_path)
+    assert run.read_manifest()["gate_refusal_kind"] is False
+    kinds = [event.kind for event in load_trace(run.trace_path).events]
+    assert kinds == [EventKind.TOOL_CALL] * 3
+    assert run.read_manifest()["stopped"] is True
+
+
+def test_no_proof_probe_runs_on_a_refusal(tmp_path: Path) -> None:
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+    attached: list[str] = []
+
+    class _CountingProducer:
+        def attach(self, event: Any) -> dict[str, Any]:
+            attached.append(event.metadata.get("tool_call_id"))
+            return {}
+
+    recorder._proof_producer = _CountingProducer()  # type: ignore[assignment]
+    steps: list[Any] = [
+        "start",
+        *[{"query": f"c{i}", "tool": "exec", "params": {"command": "ls"}} for i in range(5)],
+        {"refusal": "c4", "tool": "exec", "params": {"command": "ls"}},
+        {"result": "c0", "tool": "exec", "params": {"command": "ls"}},
+    ]
+
+    _play(recorder, steps)
+
+    assert attached == ["c0"]

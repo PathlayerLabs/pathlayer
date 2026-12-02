@@ -40,7 +40,8 @@ class EventKind(str, Enum):
     # Pathlayer, not about the agent. Action detectors (loop/retry/no_progress)
     # ignore it via their ``event_kinds`` filter, so a refusal can never count
     # as a failure of the agent and trigger a STOP of its own; ``cost_usd``
-    # stays 0.0. The event is still recorded, like every other kind.
+    # stays 0.0. The event is still recorded and passes through the
+    # pipeline like every other kind; only the action detectors skip it.
     GATE_REFUSAL = "gate_refusal"
 
 

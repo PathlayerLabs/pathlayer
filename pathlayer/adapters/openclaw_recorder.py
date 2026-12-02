@@ -220,7 +220,7 @@ class _ActiveRun:
     # (``gate_refusal_kind``): a run recorded before that rule analyzed its
     # refusals as tool calls, and rebuilding it otherwise would diverge from the
     # decisions it already committed.
-    classify_refusals: bool = True
+    classify_refusals: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,8 +239,10 @@ def _hook_part(payload: dict[str, Any], key: str) -> dict[str, Any]:
 def _classifies_refusals(manifest: dict[str, Any]) -> bool:
     """Whether a run translates Pathlayer's refusals as GATE_REFUSAL events.
 
-    Only a run whose manifest pins ``gate_refusal_kind`` does: one recorded by
-    Pathlayer 0.1.2 or earlier analyzed them as failed tool calls.
+    Only a run whose manifest pins ``gate_refusal_kind`` does: a run recorded
+    with an enforcing gate since Pathlayer 0.1.3. One recorded by 0.1.2 or
+    earlier analyzed its refusals as failed tool calls, and a passive recording
+    has none to classify.
     """
     return manifest.get(GATE_REFUSAL_KIND_KEY) is True
 
@@ -1053,7 +1055,10 @@ class OpenClawRunRecorder:
                 "pathlayer_commit": self._pathlayer_commit,
                 "listener_version": LISTENER_VERSION,
                 "llm_pricing_snapshot": self._pricing_snapshot(),
-                GATE_REFUSAL_KIND_KEY: True,
+                # Only a gate that blocks can refuse a call: a passive recorder
+                # never classifies one, so a payload merely shaped like a
+                # refusal cannot hide a failure from its detectors.
+                GATE_REFUSAL_KIND_KEY: self._enforce,
                 "openclaw_model": _extract_model(payload),
                 "openclaw_provider": _extract_provider(payload),
                 "workspace": _extract_workspace(payload),
@@ -1097,6 +1102,7 @@ class OpenClawRunRecorder:
                 pipeline=pipeline,
                 cost_state=self._initial_cost_state(),
                 session_key=context.session_key,
+                classify_refusals=_classifies_refusals(manifest),
             )
             self._arm_runtime(active)
             self._runs[run_id] = active
