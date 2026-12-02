@@ -801,17 +801,32 @@ directory it comes from.
 
 ## Replay `trace.json`
 
+To check what Pathlayer would decide on a recorded run, replay it with the
+pipeline the recorder runs (built from the same Pathlayer config):
+
+```bash
+pathlayer-replay --production /var/lib/pathlayer/runs/RUN_ID/trace.json
+# with the listener's config file:
+pathlayer-replay --production --config /etc/pathlayer/config.yaml /var/lib/pathlayer/runs/RUN_ID/trace.json
+```
+
+From Python:
+
 ```bash
 python - <<'PY'
+from pathlayer.config import build_pipeline, load_config
 from pathlayer.validation.replay import replay_trace
 from pathlayer.validation.traces import load_trace
-report = replay_trace(load_trace("/var/lib/pathlayer/runs/RUN_ID/trace.json"))
-print(report)
+trace = load_trace("/var/lib/pathlayer/runs/RUN_ID/trace.json")
+print(replay_trace(trace, pipeline=build_pipeline(load_config(None))))
 PY
 ```
 
-To replay a trace file or a folder of traces from the command line, run
-`pathlayer-replay <path>`.
+Without `--production`, `pathlayer-replay <path>` is the corpus harness: it
+scores labeled traces with the loop and no_progress detectors only, so it can
+miss a STOP the recorder made (three identical failures stop a run live through
+the retry detector, which the harness leaves out). The command's first line
+says which pipeline it used.
 
 ## Privacy warning
 
