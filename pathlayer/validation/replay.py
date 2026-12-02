@@ -18,16 +18,30 @@ anchored stall STOPs without any custom policy. The ``BudgetDetector`` and
 ``RetryDetector`` are implemented but not wired into the default detector set
 here, so traces that depend on them surface as false negatives; the harness
 reports that honestly.
+
+That corpus harness is not the pipeline a live integration runs: the OpenClaw
+recorder and :func:`~pathlayer.config.build_pipeline` also wire the retry
+detector, so a run stopped live on three identical failures replays without a
+STOP here. To reproduce a live verdict, replay with the production pipeline:
+``replay_trace(trace, pipeline=build_pipeline(config))``, or
+``pathlayer-replay --production`` (optionally ``--config PATH``; otherwise the
+config is found like the OpenClaw listener's: ``$PATHLAYER_CONFIG``, then
+``.pathlayer/config.*``). The command always prints which pipeline and which
+config it used. With the default policy ladder the only action is STOP, so
+"intervened" there is the recorder's ``stopped``; a config that enables lower
+tiers (WARN...) also counts those as interventions.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+import os
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from pathlayer.config import ConfigError, _discover, build_pipeline, load_config
 from pathlayer.detectors.base import Detector, Signal
 from pathlayer.detectors.loop import LoopDetector
 from pathlayer.detectors.no_progress import NoProgressDetector
@@ -95,6 +109,7 @@ def replay_trace(
     detectors: Sequence[Detector] | None = None,
     policy: Policy | None = None,
     progress_anchors: Sequence[ProgressAnchor] | None = None,
+    pipeline: Pipeline | None = None,
 ) -> ReplayResult:
     """Replay one trace through a fresh pipeline and summarize the outcome.
 
@@ -102,11 +117,21 @@ def replay_trace(
     suppression :func:`build_pipeline <pathlayer.config.build_pipeline>` wires
     in production (see :func:`_default_policy`), so an explicit caller has to
     opt *out* of the fix (pass a bare ``Policy()``), not opt into it.
+
+    ``pipeline`` replays through a caller-built, unused pipeline instead of the
+    corpus harness -- ``build_pipeline(config)`` reproduces what a live
+    integration decided. It excludes the three other options.
     """
-    chosen = list(detectors) if detectors is not None else _default_detectors()
-    chosen_policy = policy if policy is not None else _default_policy()
-    anchors = progress_anchors if progress_anchors is not None else _default_progress_anchors()
-    pipeline = Pipeline(chosen, chosen_policy, progress_anchors=anchors)
+    if pipeline is not None:
+        if detectors is not None or policy is not None or progress_anchors is not None:
+            raise ValueError("pass either pipeline or detectors/policy/progress_anchors")
+        if pipeline.history:
+            raise ValueError("replay needs a fresh pipeline: this one has already run")
+    else:
+        chosen = list(detectors) if detectors is not None else _default_detectors()
+        chosen_policy = policy if policy is not None else _default_policy()
+        anchors = progress_anchors if progress_anchors is not None else _default_progress_anchors()
+        pipeline = Pipeline(chosen, chosen_policy, progress_anchors=anchors)
     pipeline.run(trace.events)
 
     actions = pipeline.actions
@@ -259,10 +284,49 @@ def score(
     *,
     detectors: Sequence[Detector] | None = None,
     policy: Policy | None = None,
+    pipeline_factory: Callable[[], Pipeline] | None = None,
 ) -> Report:
-    """Replay every trace and aggregate the metrics into a :class:`Report`."""
-    results = [replay_trace(trace, detectors=detectors, policy=policy) for trace in traces]
+    """Replay every trace and aggregate the metrics into a :class:`Report`.
+
+    ``pipeline_factory`` builds a fresh pipeline per trace (for instance
+    ``lambda: build_pipeline(config)``) in place of the corpus harness.
+    """
+    if pipeline_factory is not None:
+        if detectors is not None or policy is not None:
+            raise ValueError("pass either pipeline_factory or detectors/policy")
+        results = [replay_trace(trace, pipeline=pipeline_factory()) for trace in traces]
+    else:
+        results = [replay_trace(trace, detectors=detectors, policy=policy) for trace in traces]
     return Report(results)
+
+
+HARNESS_PIPELINE = (
+    "pipeline: corpus harness (loop and no_progress only; retry and budget are not "
+    "wired, so it can miss a STOP a live run made). Use --production to replay "
+    "with the pipeline a live integration runs."
+)
+PRODUCTION_PIPELINE = (
+    "pipeline: production, built from the Pathlayer config ({source}) like the OpenClaw recorder's."
+)
+# The environment variable the OpenClaw listener reads its config path from
+# (pathlayer.adapters.openclaw_cli.CONFIG_ENV): --production resolves the
+# config in the same order, so a replay never uses another config silently.
+CONFIG_ENV = "PATHLAYER_CONFIG"
+
+
+def _config_source(explicit: str | None) -> str | None:
+    """The config file --production loads, in the listener's order, or None.
+
+    ``--config``, else ``$PATHLAYER_CONFIG``, else ``.pathlayer/config.*`` in
+    the working directory; ``None`` means the built-in defaults.
+    """
+    if explicit is not None:
+        return explicit
+    from_env = os.environ.get(CONFIG_ENV)
+    if from_env:
+        return from_env
+    discovered = _discover(Path.cwd())
+    return str(discovered) if discovered is not None else None
 
 
 # Subdirectories that are NOT part of the curated pipeline corpus and must not
@@ -310,13 +374,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="override the policy stop_threshold (confidence in [0, 1])",
     )
+    parser.add_argument(
+        "--production",
+        action="store_true",
+        help=(
+            "replay with the pipeline a live integration builds from the Pathlayer "
+            "config (default: the corpus harness, which leaves retry and budget out)"
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help=(
+            f"Pathlayer config for --production (default: ${CONFIG_ENV}, else "
+            ".pathlayer/config.* in the working directory, else the built-in "
+            "defaults: the OpenClaw listener's order)"
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.config is not None and not args.production:
+        parser.error("--config only applies with --production")
 
-    policy: Policy | None = None
-    if args.stop_threshold is not None:
-        policy = Policy(PolicyConfig(stop_threshold=args.stop_threshold))
-
-    report = score(load_traces(args.path), policy=policy)
+    if args.production:
+        try:
+            source = _config_source(args.config)
+            config = load_config(source)
+            if args.stop_threshold is not None:
+                config = replace(
+                    config, policy=replace(config.policy, stop_threshold=args.stop_threshold)
+                )
+            build_pipeline(config)  # reject an invalid config before replaying
+        except ConfigError as exc:
+            parser.error(f"invalid Pathlayer config: {exc}")
+        header = PRODUCTION_PIPELINE.format(
+            source=source if source is not None else "built-in defaults"
+        )
+        report = score(load_traces(args.path), pipeline_factory=lambda: build_pipeline(config))
+    else:
+        policy: Policy | None = None
+        if args.stop_threshold is not None:
+            policy = Policy(PolicyConfig(stop_threshold=args.stop_threshold))
+        header = HARNESS_PIPELINE
+        report = score(load_traces(args.path), policy=policy)
+    print(header)
     print(report.format())
     return 0
 
