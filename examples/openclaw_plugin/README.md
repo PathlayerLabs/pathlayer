@@ -109,7 +109,9 @@ export PATHLAYER_RUNS_DIR=/var/lib/pathlayer/runs
 pathlayer-openclaw record
 ```
 
-Expected line: `Ingest URL : http://127.0.0.1:8787/ingest`. Ctrl+C, SIGTERM or
+Expected line: `Ingest URL : http://127.0.0.1:8787/ingest`. The banner's first
+line names the installed Pathlayer version, and its `Config` line the config
+file actually loaded, or the built-in defaults. Ctrl+C, SIGTERM or
 SIGHUP stops it. Run it under systemd, tmux or
 `nohup pathlayer-openclaw record > record.log 2>&1 &`, not in a bare SSH shell
 that may close. A stopped listener means no recording and no enforcement: the
