@@ -14,6 +14,12 @@ python scripts/anc3_corpus_benchmark.py
 python scripts/anc3_corpus_benchmark.py --json
 ```
 
+In the `--json` output, `events_after_stop` and `cost_after_stop` (top level
+and per class of each report) count the events the traces hold after the
+replayed STOP. The older keys `events_avoided` and `cost_avoided` carry the
+same values. They are deprecated aliases: they will be removed in 0.2.0, so
+read the new keys.
+
 The benchmark targets exactly `healthy_trivial.json`,
 `no_progress_trivial.json`, `traces/healthy/*.json` and
 `traces/no_progress/*.json`: 20 healthy and 8 no-progress traces. Loop traces

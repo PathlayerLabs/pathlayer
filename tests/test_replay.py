@@ -184,6 +184,11 @@ def test_deprecated_avoided_names_still_read_the_same_values() -> None:
     with pytest.warns(DeprecationWarning, match="cost_after_stop"):
         assert report.cost_avoided == report.cost_after_stop == 3.0
 
+    # The warning points at the caller's line, not at replay.py.
+    with pytest.warns(DeprecationWarning) as caught:
+        _ = result.cost_avoided
+    assert caught[0].filename == __file__
+
     payload = report.to_dict()
     assert payload["events_after_stop"] == payload["events_avoided"] == 3
     assert payload["cost_after_stop"] == payload["cost_avoided"] == 3.0
