@@ -1030,7 +1030,7 @@ class OpenClawRunRecorder:
                 return active
             existing = self._store.resolve_run(run_id)
             if existing is not None:
-                return self._reattach(existing, run_id, payload)
+                return self._reattach(existing, run_id, payload, hook_kind)
             context = extract_openclaw_context(payload)
             status = "started" if hook_kind is OpenClawHookKind.RUN_START else "orphan"
             manifest = {
@@ -1109,7 +1109,11 @@ class OpenClawRunRecorder:
             return active
 
     def _reattach(
-        self, existing: RunDirectory, run_id: str, payload: dict[str, Any]
+        self,
+        existing: RunDirectory,
+        run_id: str,
+        payload: dict[str, Any],
+        hook_kind: OpenClawHookKind,
     ) -> _ActiveRun | _FinishedRun | None:
         """Adopt an on-disk run directory this process is not yet recording.
 
@@ -1124,13 +1128,22 @@ class OpenClawRunRecorder:
         manifest = existing.read_manifest()
         status = manifest.get("status")
         if status in TERMINAL_STATUSES:
-            logger.warning(
-                "%r hook for finished run %r (status=%s): a terminal run is never "
-                "reopened; only a cost hook is kept, in its late annex",
-                payload.get("hook"),
-                run_id,
-                status,
-            )
+            if hook_kind is OpenClawHookKind.LLM:
+                # OpenClaw reports a run's model usage after its agent_end: the
+                # normal order, not an anomaly worth a warning on every run.
+                logger.info(
+                    "usage report for finished run %r (status=%s) kept in its late annex",
+                    run_id,
+                    status,
+                )
+            else:
+                logger.warning(
+                    "%r hook for finished run %r (status=%s): a terminal run is never "
+                    "reopened; the hook is dropped",
+                    payload.get("hook"),
+                    run_id,
+                    status,
+                )
             return _FinishedRun(existing)
         logger.debug("re-attaching to unfinished run %r (status=%s)", run_id, status)
         persistence_reported = manifest.get("state_durable") is False

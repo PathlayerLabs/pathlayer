@@ -242,6 +242,40 @@ def test_a_late_hook_without_cost_is_still_ignored(tmp_path: Path) -> None:
     assert not run.late_events_path.exists()
 
 
+def test_a_late_llm_output_is_logged_below_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # OpenClaw sends a run's usage after its agent_end on every run: the normal
+    # order must not raise a warning each time, and the usage is still kept.
+    recorder = OpenClawRunRecorder(tmp_path, config=_PRICED)
+    recorder.process_payload(_before("r1"))
+    recorder.process_payload(_end("r1"))
+
+    with caplog.at_level("DEBUG", logger="pathlayer.adapters.openclaw_recorder"):
+        recorder.process_payload(_llm("r1"))
+
+    finished = [r for r in caplog.records if "finished run 'r1'" in r.getMessage()]
+    assert [r.levelname for r in finished] == ["INFO"]
+    assert len(_late_lines(_run(tmp_path, "r1"))) == 1
+    assert build_cost_attribution(_run(tmp_path, "r1")).late.total_usd == pytest.approx(_CALL_USD)
+
+
+def test_a_late_hook_without_cost_still_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder = OpenClawRunRecorder(tmp_path, config=_PRICED)
+    recorder.process_payload(_before("r1"))
+    recorder.process_payload(_end("r1"))
+
+    with caplog.at_level("DEBUG", logger="pathlayer.adapters.openclaw_recorder"):
+        recorder.process_payload(_tool("r1"))
+
+    finished = [r for r in caplog.records if "finished run 'r1'" in r.getMessage()]
+    assert [r.levelname for r in finished] == ["WARNING"]
+    assert "'after_tool_call'" in finished[0].getMessage()
+    assert not _run(tmp_path, "r1").late_events_path.exists()
+
+
 def test_a_late_llm_output_never_reaches_a_detector(tmp_path: Path) -> None:
     recorder = OpenClawRunRecorder(tmp_path, config=_PRICED)
     recorder.process_payload(_before("r1"))
