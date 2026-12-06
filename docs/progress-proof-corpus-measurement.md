@@ -45,8 +45,12 @@ stagnation threshold. The committed trace files are never edited.
 | True negatives | 20 | 20 | 0 |
 | FN rate on no-progress | 50.0% | 12.5% | -37.5 points |
 | Mean detection index among detected pathological traces | 11.00 | 10.57 | -0.43 |
-| Events avoided | 10 | 13 | +3 |
-| Cost avoided | $0.00 | $0.47 | +$0.47 |
+| Events after the replayed STOP | 10 | 13 | +3 |
+| Cost after the replayed STOP | $0.00 | $0.47 | +$0.47 |
+
+The last two rows count what the traces hold after the replayed STOP. They are
+not measured savings: this is an offline replay, and avoided work or cost
+depends on a STOP enforced in a live run.
 
 Detection indexes are zero-based. The three newly detected runs all STOP at
 index 10, on their 11th event. For each, the canonical post-mortem reason begins
