@@ -71,20 +71,38 @@ function log(api, level, message) {
 }
 
 // Reachability of the listener, as last observed: undefined (unknown), true or
-// false. Only a network error (fetch rejects or aborts) makes it unreachable;
-// an HTTP answer, whatever its status, proves the listener is up.
+// false. Only a network error (the connection is refused or dropped) makes it
+// unreachable; an HTTP answer, whatever its status, proves the listener is up.
+// A timeout proves neither: the listener accepted the request but did not
+// answer in time, so it is reported as slow, never as unreachable.
 let reachable;
+
+// Slowdown episode: which kinds of request ("forward", "gate") have timed out
+// since the listener last answered in time. Each kind is reported once per
+// episode, and the end of an episode once, like an outage and its recovery.
+const slowSince = { forward: false, gate: false };
+
+function clearSlow() {
+  const wasSlow = slowSince.forward || slowSince.gate;
+  slowSince.forward = false;
+  slowSince.gate = false;
+  return wasSlow;
+}
 
 function noteReachable(api) {
   const wasUnreachable = reachable === false;
+  const wasSlow = clearSlow();
   reachable = true;
   if (wasUnreachable) {
     log(api, "info", `[pathlayer] listener reachable again at ${PATHLAYER_URL}`);
+  } else if (wasSlow) {
+    log(api, "info", `[pathlayer] listener answering in time again at ${PATHLAYER_URL}`);
   }
 }
 
 function noteUnreachable(api) {
   const wasUnreachable = reachable === false;
+  clearSlow();
   reachable = false;
   if (!wasUnreachable) {
     log(
@@ -94,6 +112,42 @@ function noteUnreachable(api) {
         "(STOP not enforced) and runs are NOT recorded until it answers again",
     );
   }
+}
+
+function isTimeout(err) {
+  return err?.name === "TimeoutError";
+}
+
+// A forward the listener did not answer within SEND_TIMEOUT_MS: it reached the
+// listener, which may still record it, but nothing confirms it did.
+function noteSlowForward(api, hook) {
+  if (slowSince.forward) {
+    return;
+  }
+  slowSince.forward = true;
+  log(
+    api,
+    "warn",
+    `[pathlayer] listener slow at ${PATHLAYER_URL}: ${hook} not answered within ` +
+      `${SEND_TIMEOUT_MS} ms. Until it answers in time again, events it does not ` +
+      "answer may not be recorded, and a STOP they trigger may let one more tool call run",
+  );
+}
+
+// A decision the listener did not give within DECISION_TIMEOUT_MS: the gate
+// fails open, so this tool call runs unchecked.
+function noteSlowGate(api, toolName) {
+  if (slowSince.gate) {
+    return;
+  }
+  slowSince.gate = true;
+  log(
+    api,
+    "error",
+    `[pathlayer] listener slow at ${PATHLAYER_URL}: no decision for ${toolName} within ` +
+      `${DECISION_TIMEOUT_MS} ms, so it runs WITHOUT being checked (STOP not enforced on it). ` +
+      "Until it answers in time again, every tool call it does not decide in time runs unchecked",
+  );
 }
 
 // Per-call detail: debug when the logger has it, warn otherwise.
@@ -116,7 +170,9 @@ async function post(api, payload, timeoutMs) {
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    noteUnreachable(api);
+    if (!isTimeout(err)) {
+      noteUnreachable(api);
+    }
     throw err;
   }
   noteReachable(api);
@@ -132,6 +188,9 @@ async function forward(api, hook, event, ctx) {
       log(api, "warn", `[pathlayer] ${hook} rejected by Pathlayer: HTTP ${response.status}`);
     }
   } catch (err) {
+    if (isTimeout(err)) {
+      noteSlowForward(api, hook);
+    }
     logDetail(api, `[pathlayer] failed to forward ${hook}: ${err}`);
   }
 }
@@ -248,6 +307,10 @@ async function decide(api, event, ctx) {
       return { block: true, blockReason: reason };
     }
   } catch (err) {
+    // The decision may also time out while its body is read: same outcome.
+    if (isTimeout(err)) {
+      noteSlowGate(api, event?.toolName);
+    }
     logDetail(api, `[pathlayer] no decision for ${event?.toolName}, allowing it: ${err}`);
   }
   return undefined;
@@ -288,6 +351,7 @@ export const _internals = {
   SEND_TIMEOUT_MS,
   resetReachability: () => {
     reachable = undefined;
+    clearSlow();
   },
 };
 

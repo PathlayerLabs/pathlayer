@@ -114,8 +114,15 @@ SIGHUP stops it. Run it under systemd, tmux or
 `nohup pathlayer-openclaw record > record.log 2>&1 &`, not in a bare SSH shell
 that may close. A stopped listener means no recording and no enforcement: the
 plugin fails open and the agent keeps running unchecked. The plugin logs one
-`error` line when the listener becomes unreachable and one `info` line when it
-answers again; per-call details go to `debug` when OpenClaw's logger has it.
+`error` line when the listener becomes unreachable (connection refused or
+dropped) and one `info` line when it answers again; per-call details go to
+`debug` when OpenClaw's logger has it. A listener that is up but does not
+answer in time is reported as slow, not unreachable: one `error` line when a
+tool call's decision times out (that call runs unchecked, STOP is not enforced
+on it), one `warn` line when a forwarded event is not answered within 300 ms
+(it may not be recorded), and one `info` line once the listener answers in
+time again. A burst of parallel tool calls can cause this, because the
+listener handles events one at a time.
 
 The listener refuses to start, with a message saying what to change, when it
 cannot create or use the runs directory (`--runs-root` or
