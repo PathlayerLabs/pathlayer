@@ -1022,7 +1022,9 @@ def test_a_provider_error_on_the_last_attempt_is_the_run_outcome(tmp_path: Path)
     report = _report(run)
     assert report["outcome"] == "completed"
     assert any(
-        note.startswith("OpenClaw reported an error on this run's last attempt: Context overflow")
+        note.startswith(
+            "OpenClaw reported an error on this run's last attempt: Context overflow. The run "
+        )
         for note in report["notes"]
     )
 
@@ -1039,6 +1041,12 @@ def test_a_precheck_overflow_ends_in_error(tmp_path: Path) -> None:
     manifest = _run(tmp_path, "run-a").read_manifest()
     assert manifest["outcome"] == "error"
     assert manifest["error"] == "Context overflow: prompt too large for the model (precheck)."
+    # The message already ends its sentence: the note does not add a second period.
+    notes = _report(_run(tmp_path, "run-a"))["notes"]
+    assert (
+        "OpenClaw reported an error on this run's last attempt: Context overflow: prompt "
+        "too large for the model (precheck). The run reached an end, but not a successful one"
+    ) in notes
 
 
 def test_a_provider_error_without_a_message_still_ends_the_attempt(tmp_path: Path) -> None:
