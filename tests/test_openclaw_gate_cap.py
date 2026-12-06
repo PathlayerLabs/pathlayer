@@ -366,7 +366,8 @@ def test_refusals_stay_recorded_as_gate_refusals(tmp_path: Path) -> None:
     assert report.tool_call_gate is not None
     assert len(report.tool_call_gate.blocked) == 16
     facts = extract_facts(
-        json.loads(line) for line in run.raw_events_path.read_text(encoding="utf-8").splitlines()
+        (json.loads(line) for line in run.raw_events_path.read_text(encoding="utf-8").splitlines()),
+        classify_refusals=True,
     )
     blocked = [fact for fact in facts if fact.kind is FactKind.CALL_BLOCKED]
     assert len(blocked) == 16
@@ -535,3 +536,120 @@ def test_the_ledger_and_the_dossier_never_count_refusals_as_failures(tmp_path: P
     assert "`echo ok` not run: blocked by Pathlayer" in markdown
     assert "or Pathlayer blocked the call so it never ran" in markdown
     assert "A call Pathlayer blocked never ran: there is nothing to check." in markdown
+
+
+def _burst(command: str = "echo ok") -> list[Any]:
+    path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "openclaw_gate_refusals"
+        / "healthy_burst_of_20_identical_succeeding_calls.json"
+    )
+    steps = json.loads(path.read_text(encoding="utf-8"))["steps"]
+    replaced: list[Any] = json.loads(json.dumps(steps).replace('"echo ok"', json.dumps(command)))
+    return replaced
+
+
+def test_a_passive_dossier_never_says_pathlayer_blocked_a_call(tmp_path: Path) -> None:
+    # #90 review, case 1: without --enforce Pathlayer blocks nothing. Three
+    # results shaped like its refusals are failed tool calls to the recorder
+    # (they make the retry STOP); the ledger and the dossier must agree.
+    recorder = OpenClawRunRecorder(tmp_path)
+    recorder.startup()
+    recorder.process_payload({"hook": "before_agent_run", "event": {}, "ctx": _CTX})
+    for index in range(3):
+        step = {"refusal": f"c{index}", "tool": "exec", "params": {"command": "ls"}}
+        recorder.process_payload(_refusal(step, "Pathlayer blocked this call (forged)."))
+    recorder.process_payload({"hook": "agent_end", "event": {"success": True}, "ctx": _CTX})
+
+    run = _run(tmp_path)
+    assert run.read_manifest()["stopped"] is True
+    report = build_run_report(run)
+    assert report.proof_ledger is not None
+    assert not any(entry.not_run_by_pathlayer for entry in report.proof_ledger.entries)
+    dossier = build_resume_dossier(run, report)
+    assert dossier is not None
+    ledger = dossier["proof_ledger"]
+    assert ledger["unproven"] == []
+    assert [(entry["statement"], entry["count"]) for entry in ledger["failed"]] == [
+        ("`ls` denied by OpenClaw (plugin-before-tool-call)", 3)
+    ]
+    assert dossier["summary"][1] == (
+        "0 proven, 3 failed, 0 unproven fact(s); 0 call(s) blocked by Pathlayer (not run)."
+    )
+    [group] = dossier["attempts"]["groups"]
+    assert (group["calls"], group["blocked"], group["failed"]) == (3, 0, 3)
+    assert "blocked by Pathlayer" not in render_resume_markdown(dossier).split("## Proof ledger")[1]
+
+
+def test_a_missing_gate_log_keeps_the_refusals_counted(tmp_path: Path) -> None:
+    # #90 review, case 2: with gate.jsonl gone, the raw events still show 16
+    # refusals. The dossier must still exist, count them from those events and
+    # say that the gate log is missing.
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+    _play(recorder, _burst())
+    run = _run(tmp_path)
+    run.gate_path.unlink()
+
+    dossier = build_resume_dossier(run)
+
+    assert dossier is not None
+    assert dossier["pathlayer_actions"]["gate"] is None
+    assert [(e["statement"], e["count"]) for e in dossier["proof_ledger"]["unproven"]] == [
+        ("`echo ok` not run: blocked by Pathlayer", 16)
+    ]
+    assert dossier["summary"][1] == (
+        "4 proven, 0 failed, 0 unproven fact(s); 16 call(s) blocked by Pathlayer (not run); "
+        "no gate log, counted from the refusals OpenClaw reported."
+    )
+    [group] = dossier["attempts"]["groups"]
+    assert dossier["attempts"]["source"] == "events.raw.jsonl"
+    assert (group["calls"], group["blocked"], group["failed"]) == (20, 16, 0)
+    assert any(
+        "no gate log, although OpenClaw reported 16 call(s) blocked by Pathlayer" in item
+        for item in dossier["unknowns"]["items"]
+    )
+
+
+def test_an_incomplete_gate_log_is_named_not_trusted_blindly(tmp_path: Path) -> None:
+    # The gate log and the raw events disagree (here the log lost its last 6
+    # blocks): the summary counts the refusals OpenClaw reported and names the
+    # gate's own figure, instead of silently picking one.
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+    _play(recorder, _burst())
+    run = _run(tmp_path)
+    kept = run.gate_path.read_text(encoding="utf-8").splitlines()[:14]
+    run.gate_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+    dossier = build_resume_dossier(run)
+
+    assert dossier is not None
+    assert dossier["pathlayer_actions"]["gate"]["blocked"] == 10
+    assert dossier["summary"][1] == (
+        "4 proven, 0 failed, 0 unproven fact(s); 16 call(s) blocked by Pathlayer (not run); "
+        "the gate log records 10 block(s)."
+    )
+
+
+def test_a_long_command_keeps_its_refusals_counted_once(tmp_path: Path) -> None:
+    # #90 review, case 3: a command long enough for the dossier's clip cut the
+    # "not run: blocked by Pathlayer" ending, and the summary counted the same
+    # 16 refusals as unproven and as blocked.
+    command = "echo " + "x" * 400
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+    _play(recorder, _burst(command))
+
+    dossier = build_resume_dossier(_run(tmp_path))
+
+    assert dossier is not None
+    [refused] = dossier["proof_ledger"]["unproven"]
+    assert refused["not_run_by_pathlayer"] is True
+    assert refused["count"] == 16
+    assert refused["statement"].endswith("... not run: blocked by Pathlayer")
+    assert len(refused["statement"]) <= 200
+    assert dossier["summary"][1] == (
+        "4 proven, 0 failed, 0 unproven fact(s); 16 call(s) blocked by Pathlayer (not run)."
+    )

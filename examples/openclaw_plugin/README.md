@@ -399,6 +399,14 @@ columns:
   nor a failure of the agent), and calls whose result says nothing observable
   about how they ended (a search), counted per tool.
 
+A call counts as blocked by Pathlayer only in a run recorded with `--enforce`
+(`gate_refusal_kind: true` in its manifest), exactly as the recorder classified
+it. A passive run blocks nothing: a result shaped like a Pathlayer refusal is
+listed under `failed` ("denied by OpenClaw (plugin-before-tool-call)"), as the
+detectors saw it. In
+`report.json` each ledger entry carries `not_run_by_pathlayer`, and every count
+of blocked calls reads that flag, never the entry's wording.
+
 With a progress contract configured (ANC-4, `detectors.progress_proof`), the
 ledger also lists each required checkpoint at its last observation by the
 operator's probe: satisfied (`proven`), not satisfied (`failed`), or not
@@ -778,7 +786,9 @@ wording and counts only, with no argument and no error text:
 
 - what stopped, when, and why;
 - how many facts are proven, failed and unproven, how many calls Pathlayer
-  blocked, and how many still ran after the stop decision;
+  blocked, and how many still ran after the stop decision. The blocked calls
+  are the ones the ledger lists as "not run", counted once; when `gate.jsonl`
+  is missing, or records another number of blocks, the line says so;
 - the decision a person has to make.
 
 **Privacy.**

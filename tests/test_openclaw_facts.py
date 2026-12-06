@@ -278,7 +278,9 @@ def test_a_blocked_call_says_who_blocked_it() -> None:
     }
     other = _exec("rm -rf /")
     other["result"]["details"] = {"status": "blocked", "deniedReason": "plugin-approval"}
-    by_pathlayer, by_other = extract_facts([_record(5, blocked), _record(6, other)])
+    by_pathlayer, by_other = extract_facts(
+        [_record(5, blocked), _record(6, other)], classify_refusals=True
+    )
 
     assert by_pathlayer.kind is FactKind.CALL_BLOCKED
     assert by_pathlayer.detail["by_pathlayer"] is True
@@ -407,7 +409,7 @@ def test_the_ledger_sorts_facts_into_three_columns() -> None:
 def test_identical_facts_are_one_entry_with_a_count() -> None:
     records = [_record(i, _exec("cat missing", exitCode=1)) for i in (2, 3, 4)]
     records.append(_record(5, _blocked()))
-    ledger = build_proof_ledger(records)
+    ledger = build_proof_ledger(records, classify_refusals=True)
 
     failed = ledger.column(LEDGER_FAILED)
     assert [(entry.statement, entry.count) for entry in failed] == [
@@ -569,11 +571,30 @@ def test_a_proof_record_from_outside_the_recorder_is_ignored() -> None:
 def test_only_pathlayer_refusals_leave_the_failed_column() -> None:
     by_other = _exec("rm -rf /")
     by_other["result"]["details"] = {"status": "blocked", "deniedReason": "plugin-approval"}
-    ledger = build_proof_ledger([_record(5, _blocked()), _record(6, by_other)])
+    ledger = build_proof_ledger(
+        [_record(5, _blocked()), _record(6, by_other)], classify_refusals=True
+    )
 
     assert [entry.statement for entry in ledger.column(LEDGER_FAILED)] == [
         "`rm -rf /` denied by OpenClaw (plugin-approval)"
     ]
-    assert [entry.statement for entry in ledger.column(LEDGER_UNPROVEN)] == [
-        "`cat missing` not run: blocked by Pathlayer"
-    ]
+    [refused] = ledger.column(LEDGER_UNPROVEN)
+    assert refused.statement == "`cat missing` not run: blocked by Pathlayer"
+    assert refused.not_run_by_pathlayer is True
+    assert refused.to_dict()["not_run_by_pathlayer"] is True
+    assert ledger.column(LEDGER_FAILED)[0].not_run_by_pathlayer is False
+
+
+def test_a_refusal_shape_is_pathlayers_only_in_a_run_that_classifies_refusals() -> None:
+    # #90 review: a passive run blocks nothing, so a result shaped like a
+    # Pathlayer refusal is a refusal Pathlayer did not make. The recorder
+    # analyzes it as a failed tool call; the ledger must say the same.
+    (fact,) = extract_facts([_record(5, _blocked())])
+    assert fact.kind is FactKind.CALL_BLOCKED
+    assert fact.detail["by_pathlayer"] is False
+
+    ledger = build_proof_ledger([_record(5, _blocked())])
+    assert ledger.column(LEDGER_UNPROVEN) == ()
+    [entry] = ledger.column(LEDGER_FAILED)
+    assert entry.statement == "`cat missing` denied by OpenClaw (plugin-before-tool-call)"
+    assert entry.not_run_by_pathlayer is False

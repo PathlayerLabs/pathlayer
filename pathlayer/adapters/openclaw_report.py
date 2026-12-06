@@ -50,6 +50,7 @@ from pathlayer.adapters.openclaw_lifecycle import (
     LLM_OUTPUT,
     attempt_end_error,
     attempt_end_failed,
+    classifies_refusals,
     extract_openclaw_run_id,
 )
 from pathlayer.adapters.openclaw_readable import render_run_text, report_payload, summary_line
@@ -866,7 +867,7 @@ def build_run_report(run: RunDirectory) -> SessionReport:
 
     try:
         raw_records, torn = read_journal(run.raw_events_path)
-        built = build_proof_ledger(raw_records)
+        built = build_proof_ledger(raw_records, classify_refusals=classifies_refusals(manifest))
         ledger: ProofLedger | None = built
         if manifest.get("stopped") is True and any(
             entry.statement.startswith("contract checkpoint") for entry in built.entries

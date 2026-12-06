@@ -107,12 +107,20 @@ class OpenClawFact:
 _Make = Callable[["FactKind", dict[str, Any]], "OpenClawFact"]
 
 
-def extract_facts(records: Iterable[Mapping[str, Any]]) -> tuple[OpenClawFact, ...]:
+def extract_facts(
+    records: Iterable[Mapping[str, Any]], *, classify_refusals: bool = False
+) -> tuple[OpenClawFact, ...]:
     """Every fact the ``after_tool_call`` records of a raw journal establish, in order.
 
     ``records`` are raw journal records (``{"sequence": ..., "payload": ...}``,
     as in ``events.raw.jsonl``). Other hooks, and records without a usable
     sequence or tool name, are skipped.
+
+    ``classify_refusals`` is the run's
+    :func:`~pathlayer.adapters.openclaw_lifecycle.classifies_refusals`: only
+    then is a blocked call shaped like Pathlayer's refusal marked
+    ``by_pathlayer``, exactly as the recorder classified it. A passive run
+    blocks nothing, so the same shape there is a refusal Pathlayer did not make.
     """
     facts: list[OpenClawFact] = []
     for record in records:
@@ -125,13 +133,13 @@ def extract_facts(records: Iterable[Mapping[str, Any]]) -> tuple[OpenClawFact, .
         event = payload.get("event")
         if not isinstance(event, Mapping):
             continue
-        fact = _fact(event, sequence)
+        fact = _fact(event, sequence, classify_refusals)
         if fact is not None:
             facts.append(fact)
     return tuple(facts)
 
 
-def _fact(event: Mapping[str, Any], sequence: int) -> OpenClawFact | None:
+def _fact(event: Mapping[str, Any], sequence: int, classify_refusals: bool) -> OpenClawFact | None:
     tool = event.get("toolName")
     if not isinstance(tool, str) or not tool:
         return None
@@ -165,7 +173,7 @@ def _fact(event: Mapping[str, Any], sequence: int) -> OpenClawFact | None:
                 "command_sha256": _sha256(command) if isinstance(command, str) else None,
                 "denied_reason": denied if isinstance(denied, str) else None,
                 "reason": _clip(reason) if isinstance(reason, str) else None,
-                "by_pathlayer": is_pathlayer_refusal(event),
+                "by_pathlayer": classify_refusals and is_pathlayer_refusal(event),
             },
         )
     if tool == "exec":
@@ -327,17 +335,24 @@ def facts_to_json(facts: Iterable[OpenClawFact]) -> str:
     return json.dumps([fact.to_dict() for fact in facts], sort_keys=True, ensure_ascii=False)
 
 
-def build_proof_ledger(records: Iterable[Mapping[str, Any]]) -> ProofLedger:
+def build_proof_ledger(
+    records: Iterable[Mapping[str, Any]], *, classify_refusals: bool = False
+) -> ProofLedger:
     """The proof ledger of a run: its facts in three columns, identical ones grouped.
 
     - **proven**: commands that exited 0, files written or edited (what the
       runtime confirmed, at that moment), files read back (only that they were
       readable then);
     - **failed**: commands that exited non-zero or timed out, failed calls,
-      blocked calls;
+      calls OpenClaw or another plugin refused;
     - **unproven**: commands sent to the background (their exit 0 only says
-      they started), and tool calls whose result says nothing observable about
-      how they ended (a search), counted per tool.
+      they started), calls Pathlayer's own gate refused (they never ran;
+      flagged ``not_run_by_pathlayer``), and tool calls whose result says
+      nothing observable about how they ended (a search), counted per tool.
+
+    ``classify_refusals`` is the run's
+    :func:`~pathlayer.adapters.openclaw_lifecycle.classifies_refusals`, as for
+    :func:`extract_facts`.
 
     Identical facts (same kind, full command, working directory, path, content
     and error) are one entry with a count, in the order of their first
@@ -347,7 +362,7 @@ def build_proof_ledger(records: Iterable[Mapping[str, Any]]) -> ProofLedger:
     ledger lines or terminal output.
     """
     materialized = list(records)
-    facts = extract_facts(materialized)
+    facts = extract_facts(materialized, classify_refusals=classify_refusals)
     with_fact = {fact.sequence for fact in facts}
     cwds = Counter(fact.detail["cwd"] for fact in facts if isinstance(fact.detail.get("cwd"), str))
     usual_cwd = cwds.most_common(1)[0][0] if cwds else None
@@ -360,6 +375,7 @@ def build_proof_ledger(records: Iterable[Mapping[str, Any]]) -> ProofLedger:
             statement=_statement(group[0], usual_cwd),
             count=len(group),
             sequences=tuple(fact.sequence for fact in group),
+            not_run_by_pathlayer=is_refused_by_pathlayer(group[0]),
         )
         for group in groups.values()
     ]
@@ -476,10 +492,15 @@ def _contract_entries(records: list[Mapping[str, Any]]) -> list[LedgerEntry]:
     return entries
 
 
-# How the ledger words a call Pathlayer's gate refused (it never ran). The
-# command before it is the agent's; this suffix is always Pathlayer's own text,
-# and in the unproven column nothing else ends with it.
+# How the ledger words a call Pathlayer's gate refused (it never ran). Wording
+# only: a reader of the ledger counts these calls by the entry's structured
+# ``not_run_by_pathlayer`` flag, never by this text, which a clip can cut.
 NOT_RUN_BY_PATHLAYER = " not run: blocked by Pathlayer"
+
+
+def is_refused_by_pathlayer(fact: OpenClawFact) -> bool:
+    """True for a call Pathlayer's own gate refused, as the recorder classified it."""
+    return fact.kind is FactKind.CALL_BLOCKED and fact.detail.get("by_pathlayer") is True
 
 
 def ledger_status(fact: OpenClawFact) -> str:
@@ -491,7 +512,7 @@ def ledger_status(fact: OpenClawFact) -> str:
     """
     if fact.kind is FactKind.COMMAND_BACKGROUNDED:
         return LEDGER_UNPROVEN
-    if fact.kind is FactKind.CALL_BLOCKED and fact.detail.get("by_pathlayer"):
+    if is_refused_by_pathlayer(fact):
         return LEDGER_UNPROVEN
     if fact.kind in {
         FactKind.COMMAND_SUCCEEDED,

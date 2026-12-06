@@ -39,9 +39,14 @@ from pathlayer.adapters.openclaw_facts import (
     NOT_RUN_BY_PATHLAYER,
     OpenClawFact,
     extract_facts,
+    is_refused_by_pathlayer,
     ledger_status,
 )
-from pathlayer.adapters.openclaw_lifecycle import AGENT_END, attempt_end_error
+from pathlayer.adapters.openclaw_lifecycle import (
+    AGENT_END,
+    attempt_end_error,
+    classifies_refusals,
+)
 from pathlayer.adapters.openclaw_readable import (
     clock_text,
     detector_meaning,
@@ -68,6 +73,7 @@ from pathlayer.postmortem import (
     LEDGER_PROVEN,
     LEDGER_UNPROVEN,
     CostShare,
+    LedgerEntry,
     SessionReport,
 )
 
@@ -274,7 +280,9 @@ def needs_dossier(manifest: Mapping[str, Any], report: SessionReport) -> bool:
     """True for a run that did not end well; a healthy run gets no dossier.
 
     Healthy means: it ended (``completed``), OpenClaw reported success, and
-    Pathlayer neither stopped it nor blocked a call. A run still in flight and
+    Pathlayer neither stopped it nor blocked a call -- by its gate log, or by
+    the refusals OpenClaw reported back when that log is missing or
+    incomplete. A run still in flight and
     not stopped has nothing to resume yet. Failed attempts followed by a
     successful one are not enough: the run recovered on its own.
     """
@@ -283,6 +291,10 @@ def needs_dossier(manifest: Mapping[str, Any], report: SessionReport) -> bool:
     if manifest.get("stopped") is True or report.stop_reason is not None:
         return True
     if gate is not None and gate.blocked:
+        return True
+    if report.proof_ledger is not None and any(
+        entry.not_run_by_pathlayer for entry in report.proof_ledger.entries
+    ):
         return True
     if status in {AWAITING_RETRY_STATUS, INTERRUPTED_STATUS}:
         return True
@@ -471,7 +483,8 @@ def _attempts(
 
     From ``gate.jsonl``, where the plugin sent a digest of each call's
     arguments, never the arguments. Without a gate log the calls are grouped
-    by tool only, from the facts.
+    by tool only, from the facts, and a call is blocked when the recorder
+    classified its result as Pathlayer's refusal.
     """
     failed_ids = {
         fact.tool_call_id
@@ -519,6 +532,7 @@ def _attempts(
                 },
             )
             group["calls"] += 1
+            group["blocked"] += int(is_refused_by_pathlayer(fact))
             group["failed"] += int(ledger_status(fact) == LEDGER_FAILED)
             at = received.get(fact.sequence)
             group["first_at"] = group["first_at"] or at
@@ -550,6 +564,21 @@ def _last_clean_call(facts: Sequence[OpenClawFact], times: Mapping[int, str]) ->
     return {"status": UNKNOWN, "event_id": None, "tool": None, "kind": None, "at": None}
 
 
+def _statement_text(entry: LedgerEntry) -> str:
+    """An entry's statement, masked and clipped; a Pathlayer refusal keeps its ending.
+
+    The clip shortens the agent's command, never Pathlayer's own "not run"
+    wording, so a reader always sees why the call has no outcome.
+    """
+    statement = entry.statement
+    if entry.not_run_by_pathlayer and statement.endswith(NOT_RUN_BY_PATHLAYER):
+        head = statement[: -len(NOT_RUN_BY_PATHLAYER)]
+        return mask_text(head, MAX_STATEMENT_CHARS - len(NOT_RUN_BY_PATHLAYER)) + (
+            NOT_RUN_BY_PATHLAYER
+        )
+    return mask_text(statement, MAX_STATEMENT_CHARS)
+
+
 def _ledger(report: SessionReport) -> dict[str, Any]:
     ledger = report.proof_ledger
     if ledger is None:
@@ -558,9 +587,10 @@ def _ledger(report: SessionReport) -> dict[str, Any]:
     for column in (LEDGER_PROVEN, LEDGER_FAILED, LEDGER_UNPROVEN):
         section[column] = [
             {
-                "statement": mask_text(entry.statement, MAX_STATEMENT_CHARS),
+                "statement": _statement_text(entry),
                 "count": entry.count,
                 "event_ids": [f"openclaw:{sequence}:0" for sequence in entry.sequences],
+                "not_run_by_pathlayer": entry.not_run_by_pathlayer,
             }
             for entry in ledger.column(column)
         ]
@@ -652,7 +682,18 @@ def _unknowns(
         "whether the task itself is done: the ledger says what tool calls did, not whether "
         "the work is right"
     ]
-    if report.tool_call_gate is None:
+    refused = (
+        sum(entry.count for entry in report.proof_ledger.entries if entry.not_run_by_pathlayer)
+        if report.proof_ledger is not None
+        else 0
+    )
+    if report.tool_call_gate is None and refused:
+        unknowns.append(
+            f"the gate's own answers: this run has no gate log, although OpenClaw reported "
+            f"{refused} call(s) blocked by Pathlayer; a block whose result never came back "
+            "is not counted"
+        )
+    elif report.tool_call_gate is None:
         unknowns.append(
             "whether OpenClaw was told to block calls: this run has no gate log (recorded by "
             "an older listener, or no tool call was asked about)"
@@ -677,25 +718,32 @@ def _summary(dossier: Mapping[str, Any]) -> list[str]:
     when = f" at {clock}" if clock else ""
     detail = f": {why['detail']}" if why.get("detail") else ""
     ledger = dossier["proof_ledger"]
-    blocked = (dossier["pathlayer_actions"]["gate"] or {}).get("blocked", 0)
     counts = {
         column: sum(entry["count"] for entry in ledger[column])
         for column in (LEDGER_PROVEN, LEDGER_FAILED, LEDGER_UNPROVEN)
     }
-    # A call Pathlayer blocked is already counted as blocked: it never ran, so
-    # it is nothing left to verify either.
-    counts[LEDGER_UNPROVEN] -= sum(
-        entry["count"]
-        for entry in ledger[LEDGER_UNPROVEN]
-        if str(entry.get("statement", "")).endswith(NOT_RUN_BY_PATHLAYER)
+    # One source for the counts: the ledger's structured flag, set from the
+    # results the recorder classified as Pathlayer's refusals. A call Pathlayer
+    # blocked is counted once, as blocked: it never ran, so it is nothing left
+    # to verify either.
+    blocked = sum(
+        entry["count"] for entry in ledger[LEDGER_UNPROVEN] if entry.get("not_run_by_pathlayer")
     )
+    counts[LEDGER_UNPROVEN] -= blocked
+    gate = dossier["pathlayer_actions"]["gate"]
+    if gate is None:
+        evidence = "; no gate log, counted from the refusals OpenClaw reported" if blocked else ""
+    elif gate.get("blocked", 0) != blocked:
+        evidence = f"; the gate log records {gate.get('blocked', 0)} block(s)"
+    else:
+        evidence = ""
     after = why.get("tool_calls_after_stop")
     ran_after = f"; {after} call(s) ran after the stop decision" if after else ""
     return [
         f"{why['headline']}{when}{detail}.",
         f"{counts[LEDGER_PROVEN]} proven, {counts[LEDGER_FAILED]} failed, "
         f"{counts[LEDGER_UNPROVEN]} unproven fact(s); {blocked} call(s) blocked by "
-        f"Pathlayer (not run){ran_after}.",
+        f"Pathlayer (not run){evidence}{ran_after}.",
         f"Decision needed: {dossier['options']['decision']}.",
     ]
 
@@ -730,7 +778,7 @@ def build_resume_dossier(
         gate_records, _ = read_journal(run.gate_path)
     except ValueError:
         gate_records = []
-    facts = extract_facts(raw)
+    facts = extract_facts(raw, classify_refusals=classifies_refusals(manifest))
     received = _received_at(raw)
     times = event_times(run)
     stop_sequence, stop_index = first_stop(run)
