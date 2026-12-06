@@ -837,6 +837,13 @@ print(replay_trace(trace, pipeline=build_pipeline(load_config(None))))
 PY
 ```
 
+Replay re-runs the detectors on the events in `trace.json`, not the
+translation of the hooks into those events: a run keeps the translation of the
+Pathlayer version that recorded it. A run recorded by 0.1.2 still replays
+Pathlayer's own refusals as failed tool calls, so it can still show a STOP on
+those refusals that the current version no longer makes. The raw hooks stay in
+`events.raw.jsonl`.
+
 Without `--production`, `pathlayer-replay <path>` is the corpus harness: it
 scores labeled traces with the loop and no_progress detectors only, so it can
 miss a STOP the recorder made (three identical failures stop a run live through
