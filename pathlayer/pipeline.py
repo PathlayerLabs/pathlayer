@@ -400,7 +400,17 @@ class Pipeline:
                 evidence: Mapping[str, float] = {PROGRESS_EVIDENCE_KEY: 1.0 if advancing else 0.0}
             else:
                 evidence = {}
-            next_state, action = self._policy.step(self._hysteresis, signals, evidence)
+            if event.kind is EventKind.GATE_REFUSAL:
+                # A call Pathlayer's own gate refused carries no evidence about
+                # the agent. The detectors that skip it return their previous
+                # signals, so a policy tick here would count those stale
+                # signals once more as a confirming tick (escalate_ticks > 1)
+                # or a relaxing one (deescalate_ticks > 1). Hold the
+                # hysteresis instead: the refusal neither escalates nor
+                # de-escalates, and the committed action stands.
+                next_state, action = self._hysteresis, self._hysteresis.committed
+            else:
+                next_state, action = self._policy.step(self._hysteresis, signals, evidence)
         except Exception:
             self._history.pop()
             raise

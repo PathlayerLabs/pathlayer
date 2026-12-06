@@ -1,0 +1,88 @@
+{
+  "label": "loop",
+  "description": "stop_threshold 0.7, escalate_ticks 2: five identical failing calls, the refused fifth comes back between the real failures. The run is still stopped, on the real failures.",
+  "policy": {
+    "stop_threshold": 0.7,
+    "escalate_ticks": 2
+  },
+  "steps": [
+    "start",
+    {
+      "query": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "query": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "result": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "refusal": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      }
+    },
+    {
+      "result": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "result": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "result": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "cat /missing/file"
+      },
+      "error": "cat: /missing/file: No such file or directory"
+    },
+    {
+      "end": true
+    }
+  ]
+}

@@ -41,7 +41,9 @@ class EventKind(str, Enum):
     # ignore it via their ``event_kinds`` filter, so a refusal can never count
     # as a failure of the agent and trigger a STOP of its own; ``cost_usd``
     # stays 0.0. The event is still recorded and passes through the
-    # pipeline like every other kind; only the action detectors skip it.
+    # pipeline like every other kind, but the action detectors skip it and
+    # the pipeline holds the policy's hysteresis on it: a refusal never
+    # counts as a confirming (or relaxing) tick of a pending escalation.
     GATE_REFUSAL = "gate_refusal"
 
 

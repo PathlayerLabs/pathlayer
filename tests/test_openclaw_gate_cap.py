@@ -32,6 +32,7 @@ from pathlayer.adapters.openclaw_recorder import (
 )
 from pathlayer.adapters.openclaw_report import build_run_report
 from pathlayer.adapters.openclaw_run_store import RunDirectory, RunStore
+from pathlayer.config import PathlayerConfig, PolicySection
 from pathlayer.events import EventKind
 from pathlayer.validation.replay import replay_trace
 from pathlayer.validation.traces import load_trace
@@ -313,13 +314,31 @@ def test_the_refusal_scenarios_cover_both_labels() -> None:
     assert set(labels) == {"healthy", "loop"}
 
 
+def _scenario_recorder(root: Path, scenario: dict[str, Any]) -> OpenClawRunRecorder:
+    """A recorder with the scenario's own policy and cap, if it sets them.
+
+    A scenario without ``policy`` runs the built-in defaults, exactly as the
+    listener does without a config file.
+    """
+    cap = scenario.get("max_identical_in_flight", DEFAULT_MAX_IDENTICAL_IN_FLIGHT)
+    config = _scenario_config(scenario)
+    return OpenClawRunRecorder(root, enforce=True, config=config, max_identical_in_flight=cap)
+
+
+def _scenario_config(scenario: dict[str, Any]) -> PathlayerConfig | None:
+    policy = scenario.get("policy")
+    return None if policy is None else PathlayerConfig(policy=PolicySection(**policy))
+
+
 @pytest.mark.parametrize("path", _REFUSAL_SCENARIOS, ids=lambda path: path.stem)
 def test_refusals_never_stop_a_run_on_their_own(tmp_path: Path, path: Path) -> None:
     # The 2026-12-01 retest: the 16 refusals of a capped burst came back as 16
     # identical failures and the retry detector stopped the run on them, even
-    # when every call that ran succeeded.
+    # when every call that ran succeeded. Kropemann's follow-up (stop_threshold
+    # 0.7, escalate_ticks 2): a refusal that came back right after a tick
+    # toward STOP confirmed it, so the run stopped on the refusal.
     scenario = json.loads(path.read_text(encoding="utf-8"))
-    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder = _scenario_recorder(tmp_path, scenario)
     recorder.startup()
 
     answers = _play(recorder, scenario["steps"])
