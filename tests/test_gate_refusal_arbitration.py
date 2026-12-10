@@ -24,9 +24,16 @@ import pytest
 
 from pathlayer.adapters.openclaw_recorder import OpenClawRunRecorder
 from pathlayer.adapters.openclaw_report import build_run_report
-from pathlayer.config import PathlayerConfig, PolicySection, build_pipeline
+from pathlayer.config import (
+    DetectorsConfig,
+    PathlayerConfig,
+    PolicySection,
+    ResourceConfig,
+    build_pipeline,
+)
 from pathlayer.detectors.base import Detector, Signal
 from pathlayer.detectors.loop import LoopDetector
+from pathlayer.detectors.resource import ResourceDetector
 from pathlayer.events import EventKind, ToolEvent
 from pathlayer.pipeline import Pipeline, PipelineDecision
 from pathlayer.policies import Action, Policy
@@ -173,6 +180,74 @@ def test_a_refusal_holds_the_counter_without_resetting_it() -> None:
 
     assert _ladder_pipeline().run(events)[-1] is Action.WARN
     assert _ladder_pipeline().run(without)[-1] is Action.WARN
+
+
+def _rss(event: ToolEvent, value: int) -> ToolEvent:
+    event.metadata["rss_bytes"] = value
+    return event
+
+
+def _resource_loop_pipeline(escalate_ticks: int) -> Pipeline:
+    return Pipeline(
+        [LoopDetector(), ResourceDetector(max_rss_bytes=1000)],
+        Policy(PolicyConfig(stop_threshold=0.7, escalate_ticks=escalate_ticks)),
+    )
+
+
+def test_new_resource_evidence_on_a_refusal_stops_on_that_refusal() -> None:
+    # Kropemann's 2026-12-08 review: an RSS sample stamped on a refusal is new
+    # evidence about the process, not a stale action signal. It is arbitrated
+    # on the refusal itself, as it was before the refusal held the hysteresis.
+    pipeline = Pipeline([ResourceDetector(max_rss_bytes=1000)], Policy(PolicyConfig()))
+
+    actions = pipeline.run([_rss(_call(0), 100), _rss(_refusal(1), 1000)])
+
+    assert actions == [Action.NONE, Action.STOP]
+    post_mortem = pipeline.post_mortem
+    assert post_mortem is not None
+    assert post_mortem.stopped_at_index == 1
+    assert post_mortem.reason == "resource: 1000 peak rss byte(s) / 1000 threshold"
+
+
+def test_new_resource_evidence_on_a_refusal_counts_one_tick_with_escalate_ticks_2() -> None:
+    pipeline = Pipeline(
+        [ResourceDetector(max_rss_bytes=1000)], Policy(PolicyConfig(escalate_ticks=2))
+    )
+
+    first = pipeline.process(_rss(_refusal(0), 1000))
+
+    # One confirming tick, not two: the refusal does not stop alone ...
+    assert first is Action.NONE
+    assert pipeline.stopped is False
+    # ... and the resource signal, unchanged on the next refusal, is stale.
+    assert pipeline.process(_refusal(1)) is Action.NONE
+    assert pipeline.stopped is False
+    # The next real tick is the confirming one.
+    assert pipeline.process(_call(2)) is Action.STOP
+
+
+def test_a_stale_loop_signal_is_not_confirmed_by_a_refusal_that_carries_rss() -> None:
+    # The loop signal is stale on the refusal and neutralized; a sub-threshold
+    # RSS sample neither confirms it nor resets the pending count.
+    pipeline = _resource_loop_pipeline(escalate_ticks=2)
+
+    actions = pipeline.run([_call(0), _call(1), _call(2), _rss(_refusal(3), 10)])
+
+    assert actions == [Action.NONE] * 4
+    assert pipeline.stopped is False
+    assert pipeline.run([_call(4)])[-1] is Action.STOP
+
+
+def test_unchanged_resource_signal_on_a_refusal_is_stale() -> None:
+    # RSS already over the threshold but not yet confirmed (escalate_ticks 3):
+    # a refusal repeats the sticky peak without adding to it.
+    pipeline = Pipeline(
+        [ResourceDetector(max_rss_bytes=1000)], Policy(PolicyConfig(escalate_ticks=3))
+    )
+
+    actions = pipeline.run([_rss(_call(0), 1000), *(_refusal(1 + i) for i in range(5))])
+
+    assert set(actions) == {Action.NONE}
 
 
 def test_a_dry_run_records_no_would_be_action_on_a_refusal() -> None:
@@ -331,3 +406,48 @@ def test_every_refusal_scenario_replays_and_resumes_like_the_live_run(
     _play(_scenario_recorder(resumed_root, scenario), steps[split:])
     assert _actions(resumed_root) == _actions(live_root)
     assert _outcome(resumed_root) == _outcome(live_root)
+
+
+def test_a_refusal_that_samples_rss_over_the_limit_blocks_the_next_gate_query(
+    tmp_path: Path,
+) -> None:
+    # Kropemann's 2026-12-08 recorder check: resource detector on,
+    # max_rss_bytes=100, RSS 200 sampled on the refusal. The base stopped there;
+    # the hold must not turn the next before_tool_call into an allow.
+    sampled = {"rss": 10}
+    config = PathlayerConfig(
+        detectors=DetectorsConfig(resource=ResourceConfig(enabled=True, max_rss_bytes=100))
+    )
+    recorder = OpenClawRunRecorder(
+        tmp_path,
+        enforce=True,
+        config=config,
+        max_identical_in_flight=3,
+        sample_rss=lambda: sampled["rss"],
+    )
+    recorder.startup()
+    process = recorder.process_payload
+
+    def sampling_process(payload: dict[str, Any]) -> Any:
+        error = payload.get("event", {}).get("error")
+        if isinstance(error, str) and error.startswith("Pathlayer blocked"):
+            sampled["rss"] = 200
+        return process(payload)
+
+    recorder.process_payload = sampling_process  # type: ignore[method-assign]
+    steps = [
+        "start",
+        *[{"query": f"c{i}", "tool": "exec", "params": _LS} for i in range(4)],
+        *[{"result": f"c{i}", "tool": "exec", "params": _LS} for i in range(3)],
+        {"refusal": "c3", "tool": "exec", "params": _LS},
+        {"query": "next", "tool": "exec", "params": {"command": "pwd"}},
+    ]
+
+    answers = _play(recorder, steps)
+
+    assert answers[:3] == [None] * 3
+    assert answers[3] is not None  # the cap refused the fourth identical call
+    next_answer = answers[4]
+    assert next_answer is not None
+    assert "stopped this run" in next_answer["blockReason"]
+    assert _actions(tmp_path)[-1][1] == "STOP"

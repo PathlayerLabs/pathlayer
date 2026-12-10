@@ -202,7 +202,9 @@ What this does and does not do:
   the action detectors (loop, retry, no_progress) ignore it: they judge only
   what the agent's calls did. Nor does a refusal count as a tick of the
   arbitration: with `escalate_ticks` or `deescalate_ticks` above 1, it neither
-  confirms nor relaxes a pending escalation. The cap
+  confirms nor relaxes a pending escalation. A signal the refusal itself
+  changes, such as a resource reading (RSS) sampled on it, is new evidence and
+  is arbitrated on that refusal, escalating only. The cap
   prevents the extra calls from running, it adds no STOP of its own: a burst
   whose calls succeed runs on, and one whose calls fail is stopped on their own
   failures (labeled scenarios in `tests/fixtures/openclaw_gate_refusals/`).

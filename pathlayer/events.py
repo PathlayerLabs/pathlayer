@@ -43,7 +43,9 @@ class EventKind(str, Enum):
     # stays 0.0. The event is still recorded and passes through the
     # pipeline like every other kind, but the action detectors skip it and
     # the pipeline holds the policy's hysteresis on it: a refusal never
-    # counts as a confirming (or relaxing) tick of a pending escalation.
+    # counts as a confirming (or relaxing) tick of a pending escalation. A
+    # signal the refusal itself changes (an RSS sample stamped on it) is new
+    # evidence and is arbitrated on that event, escalating only.
     GATE_REFUSAL = "gate_refusal"
 
 
