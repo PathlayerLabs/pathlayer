@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,7 @@ from pathlayer.policies import Policy, SuppressionRule
 from pathlayer.policies.base import PolicyConfig
 from pathlayer.validation import (
     UNKNOWN_LABEL,
+    ReplayResult,
     Report,
     Trace,
     load_trace,
@@ -195,6 +198,53 @@ def test_deprecated_avoided_names_still_read_the_same_values() -> None:
     loop = payload["per_class"]["loop"]
     assert loop["events_after_stop"] == loop["events_avoided"] == 3
     assert loop["cost_after_stop"] == loop["cost_avoided"] == 3.0
+
+
+def test_the_cost_avoided_constructor_keyword_still_works_with_a_warning() -> None:
+    # Constructing with the pre-rename keyword worked on 0.1.x; keep it until 0.2.0.
+    with pytest.warns(DeprecationWarning, match="cost_after_stop") as caught:
+        result = ReplayResult(
+            label="healthy",
+            intervened=False,
+            detected_at_index=None,
+            events_processed=1,
+            events_total=1,
+            cost_avoided=0.0,
+        )
+    assert caught[0].filename == __file__
+    assert result.cost_after_stop == 0.0
+    with pytest.warns(DeprecationWarning):
+        assert result.cost_avoided == 0.0
+
+    with pytest.warns(DeprecationWarning):
+        other = ReplayResult("loop", True, 2, 3, 6, cost_avoided=3.0)
+    assert other.cost_after_stop == 3.0
+
+
+def test_replay_result_constructor_rejects_conflicting_or_missing_cost() -> None:
+    with pytest.raises(TypeError, match="both"):
+        ReplayResult("loop", True, 2, 3, 6, cost_after_stop=1.0, cost_avoided=1.0)
+    with pytest.raises(TypeError, match="cost_after_stop"):
+        ReplayResult("loop", True, 2, 3, 6)
+
+
+def test_replay_result_new_style_construction_does_not_warn() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        positional = ReplayResult("loop", True, 2, 3, 6, 3.0)
+        keyword = ReplayResult(
+            label="loop",
+            intervened=True,
+            detected_at_index=2,
+            events_processed=3,
+            events_total=6,
+            cost_after_stop=3.0,
+        )
+        copy = dataclasses.replace(keyword, label="x")
+    assert positional == keyword
+    assert copy.label == "x"
+    assert copy.cost_after_stop == 3.0
+    assert "cost_after_stop=3.0" in repr(keyword)
 
 
 # --------------------------------------------------------------------------- #

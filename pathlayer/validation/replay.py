@@ -16,7 +16,8 @@ calls already running in parallel execute even under an enforced STOP. Avoided
 work and cost depend on enforcement in the live run, which replay alone cannot
 establish (#91). ``events_avoided`` /
 ``cost_avoided`` remain as deprecated aliases of ``events_after_stop`` /
-``cost_after_stop`` until 0.2.0.
+``cost_after_stop`` until 0.2.0, and ``ReplayResult(cost_avoided=...)`` is still
+accepted by the constructor, with a warning, until then.
 
 This is the rig that makes thresholds tunable against data: build a custom
 ``Policy`` and feed it to :func:`score`.
@@ -95,7 +96,7 @@ def _default_progress_anchors() -> list[ProgressAnchor]:
     return loop_suppression_anchors()
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, init=False)
 class ReplayResult:
     """Outcome of replaying a single trace through the pipeline."""
 
@@ -107,6 +108,41 @@ class ReplayResult:
     cost_after_stop: float
     intervention_reason: str | None = None
     intervention_signals: tuple[Signal, ...] = ()
+
+    def __init__(
+        self,
+        label: str,
+        intervened: bool,
+        detected_at_index: int | None,
+        events_processed: int,
+        events_total: int,
+        cost_after_stop: float | None = None,
+        intervention_reason: str | None = None,
+        intervention_signals: tuple[Signal, ...] = (),
+        *,
+        cost_avoided: float | None = None,
+    ) -> None:
+        # ``cost_avoided=`` is the pre-rename keyword of the sixth parameter.
+        # It is still accepted, with a warning, until 0.2.0; the positional
+        # order is unchanged.
+        if cost_avoided is not None:
+            if cost_after_stop is not None:
+                raise TypeError(
+                    "ReplayResult got both cost_after_stop and the deprecated "
+                    "cost_avoided; pass only cost_after_stop"
+                )
+            _warn_deprecated("cost_avoided", "cost_after_stop")
+            cost_after_stop = cost_avoided
+        if cost_after_stop is None:
+            raise TypeError("ReplayResult missing required argument: 'cost_after_stop'")
+        self.label = label
+        self.intervened = intervened
+        self.detected_at_index = detected_at_index
+        self.events_processed = events_processed
+        self.events_total = events_total
+        self.cost_after_stop = cost_after_stop
+        self.intervention_reason = intervention_reason
+        self.intervention_signals = intervention_signals
 
     @property
     def events_after_stop(self) -> int:
