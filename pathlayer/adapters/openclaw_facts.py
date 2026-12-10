@@ -39,12 +39,16 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from pathlayer.adapters.openclaw_lifecycle import AFTER_TOOL_CALL, is_pathlayer_refusal
+from pathlayer.adapters.openclaw_lifecycle import (
+    AFTER_TOOL_CALL,
+    PLUGIN_REFUSAL,
+    is_pathlayer_refusal,
+)
 from pathlayer.postmortem import (
     LEDGER_FAILED,
     LEDGER_PROVEN,
@@ -52,6 +56,9 @@ from pathlayer.postmortem import (
     LedgerEntry,
     ProofLedger,
 )
+
+# The answer ``gate.jsonl`` records for a refused call (the recorder's ``GATE_BLOCK``).
+_GATE_BLOCK = "block"
 
 # The raw journal hook of the recorder's progress-probe records (ANC-2/ANC-4).
 PROOF_HOOK = "pathlayer_progress_proof"
@@ -107,13 +114,33 @@ class OpenClawFact:
 _Make = Callable[["FactKind", dict[str, Any]], "OpenClawFact"]
 
 
-def extract_facts(records: Iterable[Mapping[str, Any]]) -> tuple[OpenClawFact, ...]:
+def extract_facts(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    classify_refusals: bool = False,
+    legacy_gate: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[OpenClawFact, ...]:
     """Every fact the ``after_tool_call`` records of a raw journal establish, in order.
 
     ``records`` are raw journal records (``{"sequence": ..., "payload": ...}``,
     as in ``events.raw.jsonl``). Other hooks, and records without a usable
     sequence or tool name, are skipped.
+
+    ``classify_refusals`` is the run's
+    :func:`~pathlayer.adapters.openclaw_lifecycle.classifies_refusals`: only
+    then is a blocked call shaped like Pathlayer's refusal marked
+    ``by_pathlayer``, exactly as the recorder classified it. A passive run
+    blocks nothing, so the same shape there is a refusal Pathlayer did not make.
+
+    ``legacy_gate`` is for a run recorded before ``gate_refusal_kind`` existed
+    (0.1.2 or earlier): its ``gate.jsonl`` records (``[]`` when the log is
+    missing), ``None`` for any other run. It changes how a refusal is *shown*,
+    never how the run was analyzed: a refusal-shaped result whose tool call id
+    has only ``block`` records in the gate log is marked ``by_pathlayer``;
+    one the log cannot settle (no log, no record, conflicting records) carries
+    ``attribution_gap``, the reason Pathlayer's part is unknown.
     """
+    gate_answers = _gate_answers(legacy_gate) if legacy_gate is not None else None
     facts: list[OpenClawFact] = []
     for record in records:
         sequence = record.get("sequence")
@@ -125,13 +152,55 @@ def extract_facts(records: Iterable[Mapping[str, Any]]) -> tuple[OpenClawFact, .
         event = payload.get("event")
         if not isinstance(event, Mapping):
             continue
-        fact = _fact(event, sequence)
+        fact = _fact(event, sequence, classify_refusals, gate_answers, bool(legacy_gate))
         if fact is not None:
             facts.append(fact)
     return tuple(facts)
 
 
-def _fact(event: Mapping[str, Any], sequence: int) -> OpenClawFact | None:
+def _gate_answers(records: Sequence[Mapping[str, Any]]) -> dict[str, set[str]]:
+    """The answers ``gate.jsonl`` recorded, per tool call id."""
+    answers: dict[str, set[str]] = {}
+    for record in records:
+        call_id = record.get("tool_call_id")
+        decision = record.get("decision")
+        if isinstance(call_id, str) and call_id and isinstance(decision, str):
+            answers.setdefault(call_id, set()).add(decision)
+    return answers
+
+
+def _legacy_attribution(
+    event: Mapping[str, Any], answers: dict[str, set[str]], has_log: bool
+) -> tuple[bool, str | None]:
+    """Who refused a plugin-refused call of a legacy run: ``(by_pathlayer, gap)``.
+
+    ``(True, None)``: a Pathlayer-worded refusal whose call id only has
+    ``block`` answers in the gate log. ``(False, None)``: the gate allowed it,
+    so another plugin refused. ``(False, gap)``: the evidence is missing or
+    ambiguous, and ``gap`` says what is missing.
+    """
+    call_id = event.get("toolCallId")
+    if not has_log:
+        return False, GAP_NO_GATE_LOG
+    decisions = answers.get(call_id) if isinstance(call_id, str) else None
+    if not decisions:
+        return False, GAP_NO_GATE_RECORD
+    if decisions == {_GATE_BLOCK}:
+        if is_pathlayer_refusal(event):
+            return True, None
+        return False, GAP_CONFLICT
+    if _GATE_BLOCK in decisions:
+        return False, GAP_CONFLICT
+    return False, None
+
+
+def _fact(
+    event: Mapping[str, Any],
+    sequence: int,
+    classify_refusals: bool,
+    gate_answers: dict[str, set[str]] | None = None,
+    has_log: bool = False,
+) -> OpenClawFact | None:
     tool = event.get("toolName")
     if not isinstance(tool, str) or not tool:
         return None
@@ -158,16 +227,21 @@ def _fact(event: Mapping[str, Any], sequence: int) -> OpenClawFact | None:
         denied = exec_denied if exec_denied is not None else details.get("deniedReason")
         params = event.get("params")
         command = params.get("command") if isinstance(params, Mapping) else None
-        return make(
-            FactKind.CALL_BLOCKED,
-            {
-                "command": _clip(command) if isinstance(command, str) else None,
-                "command_sha256": _sha256(command) if isinstance(command, str) else None,
-                "denied_reason": denied if isinstance(denied, str) else None,
-                "reason": _clip(reason) if isinstance(reason, str) else None,
-                "by_pathlayer": is_pathlayer_refusal(event),
-            },
-        )
+        blocked: dict[str, Any] = {
+            "command": _clip(command) if isinstance(command, str) else None,
+            "command_sha256": _sha256(command) if isinstance(command, str) else None,
+            "denied_reason": denied if isinstance(denied, str) else None,
+            "reason": _clip(reason) if isinstance(reason, str) else None,
+            "by_pathlayer": classify_refusals and is_pathlayer_refusal(event),
+        }
+        if gate_answers is not None and not classify_refusals and denied == PLUGIN_REFUSAL:
+            # A run recorded before the recorder classified refusals: the
+            # gate log, when it has the call, says who refused. Presentation
+            # only: the run's events were translated without it.
+            blocked["by_pathlayer"], gap = _legacy_attribution(event, gate_answers, has_log)
+            if gap is not None:
+                blocked["attribution_gap"] = gap
+        return make(FactKind.CALL_BLOCKED, blocked)
     if tool == "exec":
         return _exec_fact(event, details, make)
     error = event.get("error")
@@ -327,17 +401,29 @@ def facts_to_json(facts: Iterable[OpenClawFact]) -> str:
     return json.dumps([fact.to_dict() for fact in facts], sort_keys=True, ensure_ascii=False)
 
 
-def build_proof_ledger(records: Iterable[Mapping[str, Any]]) -> ProofLedger:
+def build_proof_ledger(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    classify_refusals: bool = False,
+    legacy_gate: Sequence[Mapping[str, Any]] | None = None,
+) -> ProofLedger:
     """The proof ledger of a run: its facts in three columns, identical ones grouped.
 
     - **proven**: commands that exited 0, files written or edited (what the
       runtime confirmed, at that moment), files read back (only that they were
       readable then);
     - **failed**: commands that exited non-zero or timed out, failed calls,
-      blocked calls;
+      calls OpenClaw or another plugin refused;
     - **unproven**: commands sent to the background (their exit 0 only says
-      they started), and tool calls whose result says nothing observable about
-      how they ended (a search), counted per tool.
+      they started), calls Pathlayer's own gate refused (they never ran;
+      flagged ``not_run_by_pathlayer``), and tool calls whose result says
+      nothing observable about how they ended (a search), counted per tool.
+
+    ``classify_refusals`` is the run's
+    :func:`~pathlayer.adapters.openclaw_lifecycle.classifies_refusals`, as for
+    :func:`extract_facts`, and so is ``legacy_gate``: for a run recorded before
+    refusals were classified, the gate log lets the ledger say which refusals
+    were Pathlayer's, and say so when it cannot tell.
 
     Identical facts (same kind, full command, working directory, path, content
     and error) are one entry with a count, in the order of their first
@@ -347,7 +433,9 @@ def build_proof_ledger(records: Iterable[Mapping[str, Any]]) -> ProofLedger:
     ledger lines or terminal output.
     """
     materialized = list(records)
-    facts = extract_facts(materialized)
+    facts = extract_facts(
+        materialized, classify_refusals=classify_refusals, legacy_gate=legacy_gate
+    )
     with_fact = {fact.sequence for fact in facts}
     cwds = Counter(fact.detail["cwd"] for fact in facts if isinstance(fact.detail.get("cwd"), str))
     usual_cwd = cwds.most_common(1)[0][0] if cwds else None
@@ -356,10 +444,11 @@ def build_proof_ledger(records: Iterable[Mapping[str, Any]]) -> ProofLedger:
         groups.setdefault(_identity(fact), []).append(fact)
     entries = [
         LedgerEntry(
-            status=_status(group[0]),
+            status=ledger_status(group[0]),
             statement=_statement(group[0], usual_cwd),
             count=len(group),
             sequences=tuple(fact.sequence for fact in group),
+            not_run_by_pathlayer=is_refused_by_pathlayer(group[0]),
         )
         for group in groups.values()
     ]
@@ -476,8 +565,31 @@ def _contract_entries(records: list[Mapping[str, Any]]) -> list[LedgerEntry]:
     return entries
 
 
-def _status(fact: OpenClawFact) -> str:
+# How the ledger words a call Pathlayer's gate refused (it never ran). Wording
+# only: a reader of the ledger counts these calls by the entry's structured
+# ``not_run_by_pathlayer`` flag, never by this text, which a clip can cut.
+NOT_RUN_BY_PATHLAYER = " not run: blocked by Pathlayer"
+# Why a legacy run's refusal cannot be attributed (see ``extract_facts``).
+GAP_NO_GATE_LOG = "gate log missing, cannot tell if Pathlayer blocked it"
+GAP_NO_GATE_RECORD = "no matching gate log record, cannot tell if Pathlayer blocked it"
+GAP_CONFLICT = "gate log and result disagree, cannot tell if Pathlayer blocked it"
+
+
+def is_refused_by_pathlayer(fact: OpenClawFact) -> bool:
+    """True for a call Pathlayer's own gate refused, as the recorder classified it."""
+    return fact.kind is FactKind.CALL_BLOCKED and fact.detail.get("by_pathlayer") is True
+
+
+def ledger_status(fact: OpenClawFact) -> str:
+    """The ledger column a fact belongs to: proven, failed or unproven.
+
+    A call Pathlayer's own gate refused never ran: it proves nothing and is no
+    failure of the agent, so it is unproven ("not run"). A refusal by OpenClaw
+    or another plugin stays a failed call.
+    """
     if fact.kind is FactKind.COMMAND_BACKGROUNDED:
+        return LEDGER_UNPROVEN
+    if is_refused_by_pathlayer(fact):
         return LEDGER_UNPROVEN
     if fact.kind in {
         FactKind.COMMAND_SUCCEEDED,
@@ -507,6 +619,7 @@ def _identity(fact: OpenClawFact) -> tuple[Any, ...]:
         detail.get("error"),
         detail.get("denied_reason"),
         detail.get("by_pathlayer"),
+        detail.get("attribution_gap"),
     )
 
 
@@ -547,7 +660,10 @@ def _statement(fact: OpenClawFact, usual_cwd: str | None = None) -> str:
     if fact.kind is FactKind.CALL_BLOCKED:
         what = command if detail.get("command") else f"{tool} call"
         if detail.get("by_pathlayer"):
-            return f"{what} blocked by Pathlayer"
+            return f"{what}{NOT_RUN_BY_PATHLAYER}"
+        gap = detail.get("attribution_gap")
+        if gap:
+            return f"{what} denied before running; {gap}"
         denied = _inline(detail.get("denied_reason") or "no reason given")
         return f"{what} denied by OpenClaw ({denied})"
     return f"{tool} failed: {_inline(detail.get('error'))}"

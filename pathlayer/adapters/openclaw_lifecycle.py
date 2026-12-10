@@ -58,6 +58,23 @@ def _as_dict(value: Any) -> dict[str, Any]:
 PLUGIN_REFUSAL = "plugin-before-tool-call"
 # Every refusal reason Pathlayer's gate returns starts with this word.
 PATHLAYER_REFUSAL_PREFIX = "Pathlayer "
+# Manifest key pinning, per run, whether Pathlayer's own refusals are
+# classified as such (GATE_REFUSAL events, "not run" in the proof ledger). The
+# recorder writes its ``--enforce`` setting there when the run starts.
+GATE_REFUSAL_KIND_KEY = "gate_refusal_kind"
+
+
+def classifies_refusals(manifest: Mapping[str, Any]) -> bool:
+    """Whether a run's refusal-shaped results are Pathlayer's own refusals.
+
+    Only a run whose manifest pins ``gate_refusal_kind`` does: a run recorded
+    with an enforcing gate since Pathlayer 0.1.3. A passive recording blocks
+    nothing, so a result merely shaped like a Pathlayer refusal is a failed
+    call there; a run recorded by 0.1.2 or earlier analyzed its refusals as
+    failed tool calls. The recorder, the report and the resume dossier all
+    read this one flag, so they never disagree on what Pathlayer refused.
+    """
+    return manifest.get(GATE_REFUSAL_KIND_KEY) is True
 
 
 def is_pathlayer_refusal(event: Any) -> bool:

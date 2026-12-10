@@ -36,7 +36,7 @@ import argparse
 import json
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,9 +47,11 @@ from pathlayer.adapters.openclaw_facts import build_proof_ledger
 from pathlayer.adapters.openclaw_lifecycle import (
     AGENT_END,
     BEFORE_AGENT_RUN,
+    GATE_REFUSAL_KIND_KEY,
     LLM_OUTPUT,
     attempt_end_error,
     attempt_end_failed,
+    classifies_refusals,
     extract_openclaw_run_id,
 )
 from pathlayer.adapters.openclaw_readable import render_run_text, report_payload, summary_line
@@ -866,7 +868,11 @@ def build_run_report(run: RunDirectory) -> SessionReport:
 
     try:
         raw_records, torn = read_journal(run.raw_events_path)
-        built = build_proof_ledger(raw_records)
+        built = build_proof_ledger(
+            raw_records,
+            classify_refusals=classifies_refusals(manifest),
+            legacy_gate=_legacy_gate_records(run, manifest),
+        )
         ledger: ProofLedger | None = built
         if manifest.get("stopped") is True and any(
             entry.statement.startswith("contract checkpoint") for entry in built.entries
@@ -906,6 +912,24 @@ def build_run_report(run: RunDirectory) -> SessionReport:
         notes=notes,
     )
     return replace(report, proof_ledger=ledger, tool_call_gate=gate)
+
+
+def _legacy_gate_records(
+    run: RunDirectory, manifest: Mapping[str, Any]
+) -> list[dict[str, Any]] | None:
+    """The gate log of a run recorded before refusals were classified, else ``None``.
+
+    Only the ledger's wording reads it: what the run's events meant was decided
+    without the log. A missing or unreadable log is ``[]``, so the ledger says
+    it cannot tell who refused a call.
+    """
+    if GATE_REFUSAL_KIND_KEY in manifest:
+        return None
+    try:
+        records, _ = read_journal(run.gate_path)
+    except ValueError:
+        return []
+    return records
 
 
 def _tool_call_gate(run: RunDirectory) -> ToolCallGate | None:

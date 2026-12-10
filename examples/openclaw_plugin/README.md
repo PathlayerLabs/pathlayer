@@ -393,10 +393,29 @@ columns:
   (`result.details.exitCode`), a file the `write` tool confirmed writing or the
   `edit` tool confirmed editing, a file the `read` tool returned text for;
 - `failed`: a command that exited non-zero or timed out, a failed call, a call
-  blocked by Pathlayer or by OpenClaw;
+  denied by OpenClaw or by another plugin;
 - `unproven`: a command sent to the background (its exit 0 only says it
-  started), and calls whose result says nothing observable about how they
-  ended (a search), counted per tool.
+  started), a call blocked by Pathlayer (it never ran: "not run", neither done
+  nor a failure of the agent), and calls whose result says nothing observable
+  about how they ended (a search), counted per tool.
+
+A call counts as blocked by Pathlayer only in a run recorded with `--enforce`
+(`gate_refusal_kind: true` in its manifest), exactly as the recorder classified
+it. A passive run blocks nothing: a result shaped like a Pathlayer refusal is
+listed under `failed` ("denied by OpenClaw (plugin-before-tool-call)"), as the
+detectors saw it.
+
+A run recorded by 0.1.2 or earlier has no `gate_refusal_kind`, and its detectors
+analyzed its refusals as failed tool calls; that never changes. Only the wording
+does: when its `gate.jsonl` has a `block` answer for the refused call's
+`toolCallId` (and no other answer), the ledger and the dossier list the call as
+"not run: blocked by Pathlayer". When the evidence is missing or ambiguous (no
+gate log, no record for that call, conflicting records) the call stays under
+`failed` and the line says "denied before running; ... cannot tell if Pathlayer
+blocked it". A call the gate log shows as allowed was refused by another plugin
+and keeps "denied by OpenClaw". In
+`report.json` each ledger entry carries `not_run_by_pathlayer`, and every count
+of blocked calls reads that flag, never the entry's wording.
 
 With a progress contract configured (ANC-4, `detectors.progress_proof`), the
 ledger also lists each required checkpoint at its last observation by the
@@ -777,7 +796,9 @@ wording and counts only, with no argument and no error text:
 
 - what stopped, when, and why;
 - how many facts are proven, failed and unproven, how many calls Pathlayer
-  blocked, and how many still ran after the stop decision;
+  blocked, and how many still ran after the stop decision. The blocked calls
+  are the ones the ledger lists as "not run", counted once; when `gate.jsonl`
+  is missing, or records another number of blocks, the line says so;
 - the decision a person has to make.
 
 **Privacy.**

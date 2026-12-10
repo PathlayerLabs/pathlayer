@@ -863,15 +863,19 @@ class LedgerEntry:
     """One line of a proof ledger: an observed fact, how often, and where.
 
     ``status`` is :data:`LEDGER_PROVEN` (the runtime observed it done, e.g. a
-    command exited 0), :data:`LEDGER_FAILED` (the runtime observed it fail or
-    refused it) or :data:`LEDGER_UNPROVEN` (nothing observable says how it
-    ended). ``sequences`` are the raw journal records the entry rests on.
+    command exited 0), :data:`LEDGER_FAILED` (the runtime observed it fail, or
+    OpenClaw or another plugin refused it) or :data:`LEDGER_UNPROVEN` (nothing
+    observable says how it ended, or Pathlayer's own gate refused it, so it
+    never ran). ``sequences`` are the raw journal records the entry rests on.
+    ``not_run_by_pathlayer`` marks the calls Pathlayer's gate refused: a count
+    of blocked calls reads this flag, never the wording of ``statement``.
     """
 
     status: str
     statement: str
     count: int
     sequences: tuple[int, ...]
+    not_run_by_pathlayer: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -879,6 +883,7 @@ class LedgerEntry:
             "statement": self.statement,
             "count": self.count,
             "sequences": list(self.sequences),
+            "not_run_by_pathlayer": self.not_run_by_pathlayer,
         }
 
 

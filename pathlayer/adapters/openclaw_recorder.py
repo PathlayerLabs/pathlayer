@@ -73,9 +73,11 @@ from pathlayer.adapters.openclaw import (
 from pathlayer.adapters.openclaw_lifecycle import (
     AFTER_TOOL_CALL,
     AGENT_END,
+    GATE_REFUSAL_KIND_KEY,
     OpenClawHookKind,
     attempt_end_error,
     attempt_end_failed,
+    classifies_refusals,
     classify_openclaw_hook,
     extract_openclaw_context,
     extract_openclaw_run_id,
@@ -154,9 +156,6 @@ GATE_ALLOW = "allow"
 # blocked call comes back from OpenClaw as a failed action, which the adapter
 # translates as a GATE_REFUSAL event the action detectors ignore.
 DEFAULT_MAX_IDENTICAL_IN_FLIGHT = 4
-# Manifest key pinning, per run, that Pathlayer's own refusals are translated
-# as GATE_REFUSAL events (see _classifies_refusals).
-GATE_REFUSAL_KIND_KEY = "gate_refusal_kind"
 
 # The ``outcome`` of a completed run (see run_outcome).
 OUTCOME_OK = "ok"
@@ -234,17 +233,6 @@ class _FinishedRun:
 def _hook_part(payload: dict[str, Any], key: str) -> dict[str, Any]:
     value = payload.get(key)
     return dict(value) if isinstance(value, dict) else {}
-
-
-def _classifies_refusals(manifest: dict[str, Any]) -> bool:
-    """Whether a run translates Pathlayer's refusals as GATE_REFUSAL events.
-
-    Only a run whose manifest pins ``gate_refusal_kind`` does: a run recorded
-    with an enforcing gate since Pathlayer 0.1.3. One recorded by 0.1.2 or
-    earlier analyzed its refusals as failed tool calls, and a passive recording
-    has none to classify.
-    """
-    return manifest.get(GATE_REFUSAL_KIND_KEY) is True
 
 
 def _translate_recorded_payload(
@@ -1102,7 +1090,7 @@ class OpenClawRunRecorder:
                 pipeline=pipeline,
                 cost_state=self._initial_cost_state(),
                 session_key=context.session_key,
-                classify_refusals=_classifies_refusals(manifest),
+                classify_refusals=classifies_refusals(manifest),
             )
             self._arm_runtime(active)
             self._runs[run_id] = active
@@ -1189,7 +1177,7 @@ class OpenClawRunRecorder:
             started=existing.request_path.is_file(),
             events=events,
             persistence_reported=persistence_reported,
-            classify_refusals=_classifies_refusals(manifest),
+            classify_refusals=classifies_refusals(manifest),
             # The replayed events are part of this run's spend: fold them in one
             # batch so the resumed accumulator matches an uninterrupted one.
             cost_state=(
@@ -1287,7 +1275,7 @@ class OpenClawRunRecorder:
             if isinstance(event_id, str) and payloads:
                 proofs_by_event_id.setdefault(event_id, {}).update(payloads)
 
-        classify_refusals = _classifies_refusals(directory.read_manifest())
+        classify_refusals = classifies_refusals(directory.read_manifest())
         sequence = 0
         events: list[ToolEvent] = []
         for line_number, line in enumerate(lines, start=1):
