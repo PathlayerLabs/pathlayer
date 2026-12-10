@@ -229,6 +229,92 @@ test("an unreachable listener is reported once, and recovery once", async () => 
   _internals.resetReachability();
 });
 
+// Answers too late: after the plugin has given up on the request.
+const answerLate = (ms) => (_payload, res) => {
+  setTimeout(() => res.end(JSON.stringify({ ok: true })), ms).unref?.();
+};
+const levels = (level) => logs.filter(([l]) => l === level).map(([, m]) => m);
+
+test("a slow decision is reported as slow and unchecked, never as unreachable", async () => {
+  _internals.resetReachability();
+  logs.length = 0;
+  respond = answerLate(_internals.DECISION_TIMEOUT_MS + 300);
+  assert.equal(await gate(), undefined); // fails open
+  assert.equal(await gate(), undefined);
+  assert.equal(levels("error").length, 1);
+  const [message] = levels("error");
+  assert.match(message, /listener slow at http:\/\/127\.0\.0\.1:\d+\/ingest/);
+  assert.match(message, /no decision for exec within 500 ms/);
+  assert.match(message, /runs WITHOUT being checked \(STOP not enforced on it\)/);
+  assert.doesNotMatch(message, /unreachable|NOT recorded/);
+  assert.equal(levels("debug").length, 2);
+  assert.equal(levels("warn").length, 0);
+
+  // An answer in time ends the slowdown, once; a new slowdown is reported again.
+  respond = (_payload, res) => res.end(JSON.stringify({ ok: true }));
+  assert.equal(await gate(), undefined);
+  assert.equal(await gate(), undefined);
+  assert.deepEqual(levels("info"), [
+    `[pathlayer] listener answering in time again at ${process.env.PATHLAYER_URL}`,
+  ]);
+  respond = answerLate(_internals.DECISION_TIMEOUT_MS + 300);
+  assert.equal(await gate(), undefined);
+  assert.equal(levels("error").length, 2);
+  _internals.resetReachability();
+});
+
+test("a slow forward is reported as possibly not recorded, never as unreachable", async () => {
+  _internals.resetReachability();
+  logs.length = 0;
+  respond = answerLate(_internals.SEND_TIMEOUT_MS + 300);
+  for (const runId of ["run-f1", "run-f2"]) {
+    hooks.get("after_tool_call").handler({ toolName: "read" }, { ...ctx, runId });
+  }
+  const deadline = performance.now() + 2000;
+  while (levels("debug").length < 2 && performance.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(levels("debug").length, 2);
+  assert.equal(levels("warn").length, 1);
+  const [message] = levels("warn");
+  assert.match(message, /listener slow at .*after_tool_call not answered within 300 ms/);
+  assert.match(message, /may let one or more tool calls run/);
+  assert.match(message, /may not be recorded/);
+  assert.doesNotMatch(message, /unreachable/);
+  assert.equal(levels("error").length, 0);
+  _internals.resetReachability();
+});
+
+test("a listener that is not running is reported as unreachable, not as slow", async () => {
+  // The plugin reads PATHLAYER_URL at import: load a second instance of it
+  // pointed at a port nothing listens on.
+  const closed = createServer();
+  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const closedUrl = `http://127.0.0.1:${closed.address().port}/ingest`;
+  await new Promise((resolve) => closed.close(resolve));
+  const ownUrl = process.env.PATHLAYER_URL;
+  process.env.PATHLAYER_URL = closedUrl;
+  let isolated;
+  try {
+    isolated = (await import("../../pathlayer/adapters/openclaw_plugin/index.js?closed")).default;
+  } finally {
+    process.env.PATHLAYER_URL = ownUrl;
+  }
+  const isolatedHooks = new Map();
+  const isolatedLogs = [];
+  isolated.register({
+    on: (name, handler) => isolatedHooks.set(name, handler),
+    logger: Object.fromEntries(
+      ["info", "warn", "error", "debug"].map((l) => [l, (m) => isolatedLogs.push([l, m])]),
+    ),
+  });
+  assert.equal(await isolatedHooks.get("before_tool_call")(toolEvent, ctx), undefined);
+  const errors = isolatedLogs.filter(([l]) => l === "error").map(([, m]) => m);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], new RegExp(`listener unreachable at ${closedUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.doesNotMatch(errors[0], /slow/);
+});
+
 test("a first success, or an HTTP error while unknown, logs nothing about reachability", async () => {
   _internals.resetReachability();
   logs.length = 0;
