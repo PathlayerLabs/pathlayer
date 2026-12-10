@@ -653,3 +653,174 @@ def test_a_long_command_keeps_its_refusals_counted_once(tmp_path: Path) -> None:
     assert dossier["summary"][1] == (
         "4 proven, 0 failed, 0 unproven fact(s); 16 call(s) blocked by Pathlayer (not run)."
     )
+
+
+# --- Runs recorded by 0.1.2 (no gate_refusal_kind): who refused, from the gate log ---
+
+_CAP_REASON = (
+    "Pathlayer blocked this call (identical calls in flight: 4 exec call(s) with "
+    "the same arguments already running). This exact call is already running: "
+    "use its result and do not call it again."
+)
+
+
+def _legacy_run(root: Path) -> RunDirectory:
+    """A run as 0.1.2 recorded it: three cap refusals, analyzed as failed tool calls."""
+    recorder = OpenClawRunRecorder(root, enforce=True)
+    recorder.startup()
+    steps: list[Any] = [
+        "start",
+        *[{"query": f"c{i}", "tool": "exec", "params": {"command": "ls"}} for i in range(7)],
+    ]
+    _play(recorder, steps)
+    run = _run(root)
+    manifest = run.read_manifest()
+    del manifest["gate_refusal_kind"]
+    run.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    recorder._runs[_RUN].classify_refusals = False
+    for i in (4, 5, 6):
+        step = {"refusal": f"c{i}", "tool": "exec", "params": {"command": "ls"}}
+        recorder.process_payload(_refusal(step, _CAP_REASON))
+    recorder.process_payload({"hook": "agent_end", "event": {"success": True}, "ctx": _CTX})
+    return run
+
+
+def _legacy_ledger(run: RunDirectory) -> dict[str, list[tuple[str, int]]]:
+    dossier = build_resume_dossier(run)
+    assert dossier is not None
+    return {
+        column: [(entry["statement"], entry["count"]) for entry in entries]
+        for column, entries in dossier["proof_ledger"].items()
+        if isinstance(entries, list)
+    }
+
+
+def test_a_legacy_run_attributes_its_refusals_from_the_gate_log(tmp_path: Path) -> None:
+    # #90 review (2026-12-08): the gate log of a 0.1.2 run records the blocks,
+    # so the ledger says Pathlayer blocked them although its events never did.
+    run = _legacy_run(tmp_path)
+    assert {record["tool_call_id"] for record in _gate(run) if record["decision"] == "block"} == {
+        "c4",
+        "c5",
+        "c6",
+    }
+
+    ledger = _legacy_ledger(run)
+
+    assert ledger["failed"] == []
+    assert ledger["unproven"] == [("`ls` not run: blocked by Pathlayer", 3)]
+    report = build_run_report(run)
+    assert report.proof_ledger is not None
+    assert all(entry.not_run_by_pathlayer for entry in report.proof_ledger.entries)
+
+
+def test_a_legacy_run_without_a_gate_log_says_it_cannot_tell(tmp_path: Path) -> None:
+    run = _legacy_run(tmp_path)
+    run.gate_path.unlink()
+
+    ledger = _legacy_ledger(run)
+
+    assert ledger["unproven"] == []
+    assert ledger["failed"] == [
+        ("`ls` denied before running; gate log missing, cannot tell if Pathlayer blocked it", 3)
+    ]
+
+
+def test_a_legacy_refusal_the_gate_log_does_not_name_stays_unattributed(tmp_path: Path) -> None:
+    run = _legacy_run(tmp_path)
+    records = _gate(run)
+    for record in records:
+        if record["tool_call_id"] == "c6":
+            record["tool_call_id"] = "other"
+    run.gate_path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    ledger = _legacy_ledger(run)
+
+    assert ledger["unproven"] == [("`ls` not run: blocked by Pathlayer", 2)]
+    unnamed = (
+        "`ls` denied before running; no matching gate log record, "
+        "cannot tell if Pathlayer blocked it"
+    )
+    assert ledger["failed"] == [(unnamed, 1)]
+
+
+def test_a_legacy_refusal_with_conflicting_gate_records_is_not_attributed(tmp_path: Path) -> None:
+    run = _legacy_run(tmp_path)
+    records = _gate(run)
+    allowed = {**next(r for r in records if r["tool_call_id"] == "c4"), "decision": "allow"}
+    run.gate_path.write_text(
+        "".join(json.dumps(r) + "\n" for r in [*records, allowed]), encoding="utf-8"
+    )
+
+    ledger = _legacy_ledger(run)
+
+    assert ledger["unproven"] == [("`ls` not run: blocked by Pathlayer", 2)]
+    [(statement, count)] = ledger["failed"]
+    assert statement == (
+        "`ls` denied before running; gate log and result disagree, cannot tell if Pathlayer "
+        "blocked it"
+    )
+    assert count == 1
+
+
+def test_a_legacy_refusal_the_gate_allowed_was_another_plugins(tmp_path: Path) -> None:
+    run = _legacy_run(tmp_path)
+    records = [{**r, "decision": "allow"} for r in _gate(run)]
+    run.gate_path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    assert _legacy_ledger(run)["failed"] == [
+        ("`ls` denied by OpenClaw (plugin-before-tool-call)", 3)
+    ]
+
+
+def test_the_gate_log_never_changes_what_a_legacy_run_decided(tmp_path: Path) -> None:
+    # The attribution is presentation only: the same raw events give the same
+    # trace, the same decisions and the same replay with or without gate.jsonl.
+    run = _legacy_run(tmp_path)
+
+    def decided() -> tuple[Any, ...]:
+        report = build_run_report(run)
+        replay = replay_trace(load_trace(run.trace_path))
+        return (
+            report.outcome,
+            report.events_analyzed,
+            report.actions,
+            report.detectors,
+            report.findings,
+            report.stop_reason,
+            replay,
+            run.trace_path.read_bytes(),
+            run.read_manifest()["stopped"],
+        )
+
+    with_log = decided()
+    kinds = [event.kind for event in load_trace(run.trace_path).events]
+    run.gate_path.unlink()
+    without_log = decided()
+
+    assert with_log == without_log
+    assert kinds == [EventKind.TOOL_CALL] * 3
+
+
+def test_a_run_with_the_pin_is_unchanged_by_the_legacy_rule(tmp_path: Path) -> None:
+    # A 0.1.3 run classifies its refusals itself: a missing gate log does not
+    # turn them into "cannot tell".
+    path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "openclaw_gate_refusals"
+        / "healthy_burst_of_20_identical_succeeding_calls.json"
+    )
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.startup()
+    _play(recorder, json.loads(path.read_text(encoding="utf-8"))["steps"])
+    run = _run(tmp_path)
+    run.gate_path.unlink()
+
+    report = build_run_report(run)
+
+    assert report.proof_ledger is not None
+    assert [e.statement for e in report.proof_ledger.entries if e.not_run_by_pathlayer] == [
+        "`echo ok` not run: blocked by Pathlayer"
+    ]
+    assert not any("denied before running" in e.statement for e in report.proof_ledger.entries)

@@ -44,6 +44,7 @@ from pathlayer.adapters.openclaw_facts import (
 )
 from pathlayer.adapters.openclaw_lifecycle import (
     AGENT_END,
+    GATE_REFUSAL_KIND_KEY,
     attempt_end_error,
     classifies_refusals,
 )
@@ -778,7 +779,11 @@ def build_resume_dossier(
         gate_records, _ = read_journal(run.gate_path)
     except ValueError:
         gate_records = []
-    facts = extract_facts(raw, classify_refusals=classifies_refusals(manifest))
+    facts = extract_facts(
+        raw,
+        classify_refusals=classifies_refusals(manifest),
+        legacy_gate=None if GATE_REFUSAL_KIND_KEY in manifest else gate_records,
+    )
     received = _received_at(raw)
     times = event_times(run)
     stop_sequence, stop_index = first_stop(run)
