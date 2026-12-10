@@ -1,0 +1,85 @@
+{
+  "label": "healthy",
+  "description": "stop_threshold 0.7, escalate_ticks 2, cap 3: three identical calls succeed (one tick toward STOP), the refused fourth comes back, then the agent moves on. The refusal must not confirm the escalation.",
+  "policy": {
+    "stop_threshold": 0.7,
+    "escalate_ticks": 2
+  },
+  "max_identical_in_flight": 3,
+  "steps": [
+    "start",
+    {
+      "query": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "result": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "result": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "result": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "refusal": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "cat README.md"
+      }
+    },
+    {
+      "result": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "cat README.md"
+      }
+    },
+    {
+      "end": true
+    }
+  ]
+}

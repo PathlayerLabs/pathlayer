@@ -347,6 +347,30 @@ class Pipeline:
             )
         return self._last_decision
 
+    def _refusal_tick(
+        self, signals: Sequence[Signal], evidence: Mapping[str, float]
+    ) -> tuple[HysteresisState, Action]:
+        """Arbitrate a gate refusal: only a signal it changed counts, upward only.
+
+        A signal equal to the previous tick's is stale (the detector skipped the
+        refusal, or the refusal added nothing to it) and is neutralized. The
+        policy then runs on what is left; its result is adopted only when it
+        raises the committed tier or builds pressure toward it. Otherwise the
+        hysteresis is held untouched, so a refusal never confirms a stale
+        signal, never relaxes a committed tier and never resets a pending count.
+        """
+        held = self._hysteresis
+        previous = self._last_decision_inputs
+        before = {s.name: s for s in previous.signals} if previous is not None else {}
+        fresh = [
+            sig if sig != before.get(sig.name, Signal(sig.name, 0.0)) else Signal(sig.name, 0.0)
+            for sig in signals
+        ]
+        next_state, action = self._policy.step(held, fresh, evidence)
+        if action > held.committed or next_state.up_count > held.up_count:
+            return next_state, action
+        return held, held.committed
+
     def process(self, event: ToolEvent, *, event_id: str | None = None) -> Action:
         """Process one event and return the arbitrated action.
 
@@ -400,7 +424,20 @@ class Pipeline:
                 evidence: Mapping[str, float] = {PROGRESS_EVIDENCE_KEY: 1.0 if advancing else 0.0}
             else:
                 evidence = {}
-            next_state, action = self._policy.step(self._hysteresis, signals, evidence)
+            if event.kind is EventKind.GATE_REFUSAL:
+                # A call Pathlayer's own gate refused carries no evidence about
+                # the agent. The detectors that skip it return their previous
+                # signals, so a policy tick here would count those stale
+                # signals once more as a confirming tick (escalate_ticks > 1)
+                # or a relaxing one (deescalate_ticks > 1). Hold the
+                # hysteresis instead: the refusal neither escalates nor
+                # de-escalates, and the committed action stands. The one
+                # exception is a signal the refusal itself changed (an RSS
+                # sample stamped on it): that evidence is new, so it is
+                # arbitrated now, alone, and may only escalate.
+                next_state, action = self._refusal_tick(signals, evidence)
+            else:
+                next_state, action = self._policy.step(self._hysteresis, signals, evidence)
         except Exception:
             self._history.pop()
             raise

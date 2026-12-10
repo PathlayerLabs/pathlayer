@@ -1,0 +1,99 @@
+{
+  "label": "healthy",
+  "description": "stop_threshold 0.7, escalate_ticks 3, cap 3: three identical calls succeed, two refusals come back, then the agent moves on. Neither refusal may count as a confirming tick.",
+  "policy": {
+    "stop_threshold": 0.7,
+    "escalate_ticks": 3
+  },
+  "max_identical_in_flight": 3,
+  "steps": [
+    "start",
+    {
+      "query": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "result": "c0",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "result": "c1",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "result": "c2",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "refusal": "c3",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "refusal": "c4",
+      "tool": "exec",
+      "params": {
+        "command": "ls src"
+      }
+    },
+    {
+      "query": "c5",
+      "tool": "exec",
+      "params": {
+        "command": "cat README.md"
+      }
+    },
+    {
+      "result": "c5",
+      "tool": "exec",
+      "params": {
+        "command": "cat README.md"
+      }
+    },
+    {
+      "end": true
+    }
+  ]
+}
