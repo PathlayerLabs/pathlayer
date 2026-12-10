@@ -278,6 +278,7 @@ test("a slow forward is reported as possibly not recorded, never as unreachable"
   assert.equal(levels("warn").length, 1);
   const [message] = levels("warn");
   assert.match(message, /listener slow at .*after_tool_call not answered within 300 ms/);
+  assert.match(message, /may let one or more tool calls run/);
   assert.match(message, /may not be recorded/);
   assert.doesNotMatch(message, /unreachable/);
   assert.equal(levels("error").length, 0);
@@ -310,7 +311,7 @@ test("a listener that is not running is reported as unreachable, not as slow", a
   assert.equal(await isolatedHooks.get("before_tool_call")(toolEvent, ctx), undefined);
   const errors = isolatedLogs.filter(([l]) => l === "error").map(([, m]) => m);
   assert.equal(errors.length, 1);
-  assert.match(errors[0], new RegExp(`listener unreachable at ${closedUrl.replace(/[.]/g, "\\.")}`));
+  assert.match(errors[0], new RegExp(`listener unreachable at ${closedUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   assert.doesNotMatch(errors[0], /slow/);
 });
 

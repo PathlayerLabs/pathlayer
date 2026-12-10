@@ -224,7 +224,7 @@ What this does and does not do:
 - **Timing.** The plugin waits (at most 0.3 s) for its previous forward of the
   run to be answered before asking, so the tool call that follows the event
   that triggered the STOP is the first one blocked. If that forward times out,
-  one more call can run.
+  one or more calls can run.
 - **Several attempts.** OpenClaw can run one `runId` in several attempts
   (after a compaction, a timeout or a provider failover), each ending with its
   own `agent_end`. A run stopped in one attempt stays blocked in the next ones,

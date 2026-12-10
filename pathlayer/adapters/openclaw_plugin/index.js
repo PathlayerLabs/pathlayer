@@ -130,7 +130,7 @@ function noteSlowForward(api, hook) {
     "warn",
     `[pathlayer] listener slow at ${PATHLAYER_URL}: ${hook} not answered within ` +
       `${SEND_TIMEOUT_MS} ms. Until it answers in time again, events it does not ` +
-      "answer may not be recorded, and a STOP they trigger may let one more tool call run",
+      "answer may not be recorded, and a STOP they trigger may let one or more tool calls run",
   );
 }
 
