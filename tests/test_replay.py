@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,7 @@ from pathlayer.policies import Policy, SuppressionRule
 from pathlayer.policies.base import PolicyConfig
 from pathlayer.validation import (
     UNKNOWN_LABEL,
+    ReplayResult,
     Report,
     Trace,
     load_trace,
@@ -46,14 +49,14 @@ def _healthy() -> Trace:
 # --------------------------------------------------------------------------- #
 # replay_trace
 # --------------------------------------------------------------------------- #
-def test_replay_loop_intervenes_and_avoids_work() -> None:
+def test_replay_loop_intervenes_and_counts_events_after_stop() -> None:
     result = replay_trace(_loop(repeats=8, cost=1.0))
     assert result.intervened
     # LoopDetector(k=2) reaches stop_threshold 0.9 at the 5th repeat (index 4).
     assert result.detected_at_index == 4
     assert result.events_processed == 5
-    assert result.events_avoided == 3
-    assert result.cost_avoided == 3.0
+    assert result.events_after_stop == 3
+    assert result.cost_after_stop == 3.0
     assert result.intervention_reason is not None
     assert result.intervention_reason.startswith("loop")
     assert {signal.name for signal in result.intervention_signals} == {"loop", "no_progress"}
@@ -63,8 +66,8 @@ def test_replay_healthy_does_not_intervene() -> None:
     result = replay_trace(_healthy())
     assert not result.intervened
     assert result.detected_at_index is None
-    assert result.events_avoided == 0
-    assert result.cost_avoided == 0.0
+    assert result.events_after_stop == 0
+    assert result.cost_after_stop == 0.0
     assert result.intervention_reason is None
     assert result.intervention_signals == ()
 
@@ -79,7 +82,7 @@ def test_replay_threshold_is_tunable() -> None:
 def test_replay_with_no_detectors_never_intervenes() -> None:
     result = replay_trace(_loop(), detectors=[])
     assert not result.intervened
-    assert result.events_avoided == 0
+    assert result.events_after_stop == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -136,14 +139,112 @@ def test_empty_report_has_zero_rates() -> None:
     assert report.fp_rate == 0.0
     assert report.fn_rate == 0.0
     assert report.mean_detection_latency == 0.0
-    assert report.events_avoided == 0
-    assert report.cost_avoided == 0.0
+    assert report.events_after_stop == 0
+    assert report.cost_after_stop == 0.0
 
 
 def test_report_format_is_human_readable() -> None:
     text = score([_loop(), _healthy()]).format()
     assert "FP=" in text
     assert "per class:" in text
+
+
+def test_events_after_a_replayed_stop_are_never_reported_as_avoided() -> None:
+    # #91: replay reproduces a decision, not an enforcement. The events the
+    # trace holds after the replayed STOP may have run (passive recording,
+    # parallel calls), so the report counts them without calling them savings.
+    text = score([_loop(), _healthy()]).format()
+
+    assert "events after the replayed STOP: 3, $3.00" in text
+    assert "loop: 1/1 intervened, 3 events after the replayed STOP, $3.00" in text
+    assert "healthy: 0/1 intervened, 0 events after the replayed STOP, $0.00" in text
+    assert "not proven savings" in text
+    assert "enforcement in the live run" in text
+    assert "avoided work" in text.lower()
+    assert "work avoided" not in text.lower()
+    assert "events avoided" not in text.lower()
+
+
+def test_the_caveat_is_only_printed_when_events_follow_a_stop() -> None:
+    text = score([_healthy()]).format()
+
+    assert "events after the replayed STOP: 0, $0.00" in text
+    assert "not proven savings" not in text
+
+
+def test_deprecated_avoided_names_still_read_the_same_values() -> None:
+    # The old names stay readable until 0.2.0 so existing callers and JSON
+    # readers do not break, but attribute access warns.
+    report = score([_loop(), _healthy()])
+    result = report.results[0]
+
+    with pytest.warns(DeprecationWarning, match="events_after_stop"):
+        assert result.events_avoided == result.events_after_stop == 3
+    with pytest.warns(DeprecationWarning, match="cost_after_stop"):
+        assert result.cost_avoided == result.cost_after_stop == 3.0
+    with pytest.warns(DeprecationWarning, match="events_after_stop"):
+        assert report.events_avoided == report.events_after_stop == 3
+    with pytest.warns(DeprecationWarning, match="cost_after_stop"):
+        assert report.cost_avoided == report.cost_after_stop == 3.0
+
+    # The warning points at the caller's line, not at replay.py.
+    with pytest.warns(DeprecationWarning) as caught:
+        _ = result.cost_avoided
+    assert caught[0].filename == __file__
+
+    payload = report.to_dict()
+    assert payload["events_after_stop"] == payload["events_avoided"] == 3
+    assert payload["cost_after_stop"] == payload["cost_avoided"] == 3.0
+    loop = payload["per_class"]["loop"]
+    assert loop["events_after_stop"] == loop["events_avoided"] == 3
+    assert loop["cost_after_stop"] == loop["cost_avoided"] == 3.0
+
+
+def test_the_cost_avoided_constructor_keyword_still_works_with_a_warning() -> None:
+    # Constructing with the pre-rename keyword worked on 0.1.x; keep it until 0.2.0.
+    with pytest.warns(DeprecationWarning, match="cost_after_stop") as caught:
+        result = ReplayResult(
+            label="healthy",
+            intervened=False,
+            detected_at_index=None,
+            events_processed=1,
+            events_total=1,
+            cost_avoided=0.0,
+        )
+    assert caught[0].filename == __file__
+    assert result.cost_after_stop == 0.0
+    with pytest.warns(DeprecationWarning):
+        assert result.cost_avoided == 0.0
+
+    with pytest.warns(DeprecationWarning):
+        other = ReplayResult("loop", True, 2, 3, 6, cost_avoided=3.0)
+    assert other.cost_after_stop == 3.0
+
+
+def test_replay_result_constructor_rejects_conflicting_or_missing_cost() -> None:
+    with pytest.raises(TypeError, match="both"):
+        ReplayResult("loop", True, 2, 3, 6, cost_after_stop=1.0, cost_avoided=1.0)
+    with pytest.raises(TypeError, match="cost_after_stop"):
+        ReplayResult("loop", True, 2, 3, 6)
+
+
+def test_replay_result_new_style_construction_does_not_warn() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        positional = ReplayResult("loop", True, 2, 3, 6, 3.0)
+        keyword = ReplayResult(
+            label="loop",
+            intervened=True,
+            detected_at_index=2,
+            events_processed=3,
+            events_total=6,
+            cost_after_stop=3.0,
+        )
+        copy = dataclasses.replace(keyword, label="x")
+    assert positional == keyword
+    assert copy.label == "x"
+    assert copy.cost_after_stop == 3.0
+    assert "cost_after_stop=3.0" in repr(keyword)
 
 
 # --------------------------------------------------------------------------- #

@@ -59,8 +59,8 @@ def test_before_after_confusion_matrix_and_latency(comparison: BenchmarkComparis
     assert (after.false_positives, after.false_negatives) == (0, 1)
     assert (after.true_positives, after.true_negatives) == (7, 20)
     assert after.mean_detection_latency == pytest.approx(10.57, abs=0.005)
-    assert after.events_avoided - before.events_avoided == 3
-    assert after.cost_avoided - before.cost_avoided == pytest.approx(0.47)
+    assert after.events_after_stop - before.events_after_stop == 3
+    assert after.cost_after_stop - before.cost_after_stop == pytest.approx(0.47)
 
 
 def test_three_new_stops_are_no_progress_only_at_index_ten(

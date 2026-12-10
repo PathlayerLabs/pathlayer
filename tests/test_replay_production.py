@@ -80,6 +80,35 @@ def test_a_production_replay_reaches_the_live_verdict(
         assert manifest["health_reason"] == f"pathlayer stopped: {result.intervention_reason}"
 
 
+def test_a_passive_run_reports_events_after_the_replayed_stop_not_savings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # #91, the case Kropemann recorded: six identical failures in passive mode
+    # (the recorder's default, enforce=False). STOP is selected after the
+    # third, yet all six calls ran and are in the trace. The three after the
+    # replayed STOP are not avoided work.
+    manifest, trace = _record(tmp_path / "run", [_FAIL] * 6)
+    assert manifest["stopped"] is True
+    assert len(trace.events) == 6
+
+    result = replay_trace(trace, pipeline=build_pipeline())
+    assert result.detected_at_index == 2
+    assert result.events_after_stop == 3
+
+    from pathlayer.validation.traces import dump_trace
+
+    path = tmp_path / "passive.json"
+    dump_trace(trace, path)
+    assert main(["--production", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "events after the replayed STOP: 3, $0.00" in out
+    assert "not proven savings" in out
+    assert "enforcement in the live run" in out
+    assert "avoided:" not in out
+    assert "events avoided" not in out
+
+
 def test_the_corpus_harness_still_misses_a_retry_stop(tmp_path: Path) -> None:
     # The documented difference, kept on purpose: the harness scores loop and
     # no_progress only. Pinned so the CLI header stays true.

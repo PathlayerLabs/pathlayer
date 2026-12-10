@@ -823,6 +823,13 @@ With the default policy only STOP is an action, so "intervened" matches the
 recorder's `stopped`; if your config enables lower tiers (WARN...), those count
 as interventions too.
 
+The report counts the **events after the replayed STOP**, and their cost. They
+are not savings: in passive mode (without `--enforce`) every one of them ran,
+and calls already running in parallel can run even under an enforced STOP.
+Replay shows where Pathlayer decided to STOP; whether work and cost were
+actually avoided depends on enforcement in the live run, which replay alone
+cannot establish.
+
 From Python:
 
 ```bash

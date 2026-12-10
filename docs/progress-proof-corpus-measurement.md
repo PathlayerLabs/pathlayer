@@ -14,6 +14,12 @@ python scripts/anc3_corpus_benchmark.py
 python scripts/anc3_corpus_benchmark.py --json
 ```
 
+In the `--json` output, `events_after_stop` and `cost_after_stop` (top level
+and per class of each report) count the events the traces hold after the
+replayed STOP. The older keys `events_avoided` and `cost_avoided` carry the
+same values. They are deprecated aliases: they will be removed in 0.2.0, so
+read the new keys.
+
 The benchmark targets exactly `healthy_trivial.json`,
 `no_progress_trivial.json`, `traces/healthy/*.json` and
 `traces/no_progress/*.json`: 20 healthy and 8 no-progress traces. Loop traces
@@ -45,8 +51,12 @@ stagnation threshold. The committed trace files are never edited.
 | True negatives | 20 | 20 | 0 |
 | FN rate on no-progress | 50.0% | 12.5% | -37.5 points |
 | Mean detection index among detected pathological traces | 11.00 | 10.57 | -0.43 |
-| Events avoided | 10 | 13 | +3 |
-| Cost avoided | $0.00 | $0.47 | +$0.47 |
+| Events after the replayed STOP | 10 | 13 | +3 |
+| Cost after the replayed STOP | $0.00 | $0.47 | +$0.47 |
+
+The last two rows count what the traces hold after the replayed STOP. They are
+not measured savings: this is an offline replay, and avoided work or cost
+depends on a STOP enforced in a live run.
 
 Detection indexes are zero-based. The three newly detected runs all STOP at
 index 10, on their 11th event. For each, the canonical post-mortem reason begins

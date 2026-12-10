@@ -7,7 +7,17 @@ well the detectors behave:
 - **false positives**: a ``healthy`` trace that triggers an intervention;
 - **false negatives**: a ``loop`` / ``no_progress`` trace that is never caught;
 - **detection latency**: how many steps until the first intervention;
-- **work avoided**: events (and their cost) skipped after a ``STOP``.
+- **events after the replayed STOP**: events (and their cost) the trace holds
+  after the ``STOP`` the replay reaches.
+
+Those events are not proven savings. The replayed STOP is a decision, not an
+enforcement: in a passively recorded run every event after it executed, and
+calls already running in parallel execute even under an enforced STOP. Avoided
+work and cost depend on enforcement in the live run, which replay alone cannot
+establish (#91). ``events_avoided`` /
+``cost_avoided`` remain as deprecated aliases of ``events_after_stop`` /
+``cost_after_stop`` until 0.2.0, and ``ReplayResult(cost_avoided=...)`` is still
+accepted by the constructor, with a warning, until then.
 
 This is the rig that makes thresholds tunable against data: build a custom
 ``Policy`` and feed it to :func:`score`.
@@ -36,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -85,7 +96,7 @@ def _default_progress_anchors() -> list[ProgressAnchor]:
     return loop_suppression_anchors()
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, init=False)
 class ReplayResult:
     """Outcome of replaying a single trace through the pipeline."""
 
@@ -94,13 +105,73 @@ class ReplayResult:
     detected_at_index: int | None
     events_processed: int
     events_total: int
-    cost_avoided: float
+    cost_after_stop: float
     intervention_reason: str | None = None
     intervention_signals: tuple[Signal, ...] = ()
 
+    def __init__(
+        self,
+        label: str,
+        intervened: bool,
+        detected_at_index: int | None,
+        events_processed: int,
+        events_total: int,
+        cost_after_stop: float | None = None,
+        intervention_reason: str | None = None,
+        intervention_signals: tuple[Signal, ...] = (),
+        *,
+        cost_avoided: float | None = None,
+    ) -> None:
+        # ``cost_avoided=`` is the pre-rename keyword of the sixth parameter.
+        # It is still accepted, with a warning, until 0.2.0; the positional
+        # order is unchanged.
+        if cost_avoided is not None:
+            if cost_after_stop is not None:
+                raise TypeError(
+                    "ReplayResult got both cost_after_stop and the deprecated "
+                    "cost_avoided; pass only cost_after_stop"
+                )
+            _warn_deprecated("cost_avoided", "cost_after_stop")
+            cost_after_stop = cost_avoided
+        if cost_after_stop is None:
+            raise TypeError("ReplayResult missing required argument: 'cost_after_stop'")
+        self.label = label
+        self.intervened = intervened
+        self.detected_at_index = detected_at_index
+        self.events_processed = events_processed
+        self.events_total = events_total
+        self.cost_after_stop = cost_after_stop
+        self.intervention_reason = intervention_reason
+        self.intervention_signals = intervention_signals
+
+    @property
+    def events_after_stop(self) -> int:
+        """Events the trace holds after the replayed STOP (0 without a STOP).
+
+        Not proven savings: see the module docstring.
+        """
+        return self.events_total - self.events_processed
+
     @property
     def events_avoided(self) -> int:
-        return self.events_total - self.events_processed
+        """Deprecated alias of :attr:`events_after_stop`, removed in 0.2.0."""
+        _warn_deprecated("events_avoided", "events_after_stop")
+        return self.events_after_stop
+
+    @property
+    def cost_avoided(self) -> float:
+        """Deprecated alias of :attr:`cost_after_stop`, removed in 0.2.0."""
+        _warn_deprecated("cost_avoided", "cost_after_stop")
+        return self.cost_after_stop
+
+
+def _warn_deprecated(old: str, new: str) -> None:
+    warnings.warn(
+        f"{old} is deprecated, use {new}: a replay counts the events after the "
+        "replayed STOP, which it cannot show were avoided",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 def replay_trace(
@@ -140,7 +211,7 @@ def replay_trace(
     )
     processed = len(pipeline.history)
     total = len(trace.events)
-    cost_avoided = sum(event.cost_usd for event in trace.events[processed:])
+    cost_after_stop = sum(event.cost_usd for event in trace.events[processed:])
     post_mortem = pipeline.post_mortem
     return ReplayResult(
         label=trace.label,
@@ -148,10 +219,19 @@ def replay_trace(
         detected_at_index=detected_at_index,
         events_processed=processed,
         events_total=total,
-        cost_avoided=cost_avoided,
+        cost_after_stop=cost_after_stop,
         intervention_reason=post_mortem.reason if post_mortem is not None else None,
         intervention_signals=post_mortem.signals if post_mortem is not None else (),
     )
+
+
+# Printed under a non-zero count: the replayed STOP is a decision, not an
+# enforcement, so the events after it are never reported as avoided.
+AFTER_STOP_CAVEAT = (
+    "  not proven savings: a recorded run executed them all in passive mode, and "
+    "parallel calls can run even under an enforced STOP. Avoided work and cost "
+    "depend on enforcement in the live run; replay alone cannot establish them."
+)
 
 
 @dataclass(slots=True)
@@ -223,27 +303,51 @@ class Report:
         return sum(latencies) / len(latencies) if latencies else 0.0
 
     @property
+    def events_after_stop(self) -> int:
+        return sum(r.events_after_stop for r in self.results)
+
+    @property
+    def cost_after_stop(self) -> float:
+        return sum(r.cost_after_stop for r in self.results)
+
+    @property
     def events_avoided(self) -> int:
-        return sum(r.events_avoided for r in self.results)
+        """Deprecated alias of :attr:`events_after_stop`, removed in 0.2.0."""
+        _warn_deprecated("events_avoided", "events_after_stop")
+        return self.events_after_stop
 
     @property
     def cost_avoided(self) -> float:
-        return sum(r.cost_avoided for r in self.results)
+        """Deprecated alias of :attr:`cost_after_stop`, removed in 0.2.0."""
+        _warn_deprecated("cost_avoided", "cost_after_stop")
+        return self.cost_after_stop
 
     def per_class(self) -> dict[str, dict[str, Any]]:
         labels = sorted({r.label for r in self.results})
         out: dict[str, dict[str, Any]] = {}
         for label in labels:
             group = [r for r in self.results if r.label == label]
+            events_after_stop = sum(r.events_after_stop for r in group)
+            cost_after_stop = sum(r.cost_after_stop for r in group)
             out[label] = {
                 "total": len(group),
                 "intervened": sum(1 for r in group if r.intervened),
-                "events_avoided": sum(r.events_avoided for r in group),
-                "cost_avoided": sum(r.cost_avoided for r in group),
+                "events_after_stop": events_after_stop,
+                "cost_after_stop": cost_after_stop,
+                # Deprecated aliases with the same values, removed in 0.2.0.
+                "events_avoided": events_after_stop,
+                "cost_avoided": cost_after_stop,
             }
         return out
 
     def to_dict(self) -> dict[str, Any]:
+        """JSON-ready metrics.
+
+        ``events_avoided`` / ``cost_avoided`` (top level and per class) are
+        deprecated aliases of ``events_after_stop`` / ``cost_after_stop`` with
+        the same values, kept so existing readers do not break; they are removed
+        in 0.2.0. Neither name is a proven saving (see the module docstring).
+        """
         return {
             "traces": len(self.results),
             "unscored": self.unscored_total,
@@ -254,8 +358,11 @@ class Report:
             "fp_rate": self.fp_rate,
             "fn_rate": self.fn_rate,
             "mean_detection_latency": self.mean_detection_latency,
-            "events_avoided": self.events_avoided,
-            "cost_avoided": self.cost_avoided,
+            "events_after_stop": self.events_after_stop,
+            "cost_after_stop": self.cost_after_stop,
+            # Deprecated aliases with the same values, removed in 0.2.0.
+            "events_avoided": self.events_after_stop,
+            "cost_avoided": self.cost_after_stop,
             "per_class": self.per_class(),
         }
 
@@ -268,13 +375,17 @@ class Report:
             f"FN={self.false_negatives} (rate {self.fn_rate:.2f})  "
             f"TP={self.true_positives}  TN={self.true_negatives}",
             f"mean detection latency: {self.mean_detection_latency:.2f} steps",
-            f"work avoided: {self.events_avoided} events, ${self.cost_avoided:.2f}",
-            "per class:",
+            f"events after the replayed STOP: {self.events_after_stop}, "
+            f"${self.cost_after_stop:.2f}",
         ]
+        if self.events_after_stop:
+            lines.append(AFTER_STOP_CAVEAT)
+        lines.append("per class:")
         for label, stats in self.per_class().items():
             lines.append(
                 f"  {label}: {stats['intervened']}/{stats['total']} intervened, "
-                f"{stats['events_avoided']} events avoided, ${stats['cost_avoided']:.2f}"
+                f"{stats['events_after_stop']} events after the replayed STOP, "
+                f"${stats['cost_after_stop']:.2f}"
             )
         return "\n".join(lines)
 
