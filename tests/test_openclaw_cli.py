@@ -388,6 +388,71 @@ def test_record_announces_ready_only_once_it_catches_a_stop_signal(
     assert signal.getsignal(signal.SIGTERM) is original
 
 
+def _banner(args: Any, capsys: pytest.CaptureFixture[str]) -> str:
+    stop = threading.Event()
+    stop.set()
+    assert openclaw_cli.run_record(args, stop=stop) == 0
+    return capsys.readouterr().out
+
+
+def test_the_banner_names_the_version_and_the_built_in_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    args = openclaw_cli.parse_args(["record", "--port", "0", "--runs-root", str(tmp_path / "runs")])
+
+    out = _banner(args, capsys)
+
+    assert f"Pathlayer {pathlayer.__version__} OpenClaw recorder -- ready." in out
+    assert (
+        "Config     : built-in defaults (no --config, no $PATHLAYER_CONFIG, "
+        f"no {tmp_path / '.pathlayer'}/config.{{yaml,yml,json}})"
+    ) in out
+    assert f"Hooks      : {', '.join(openclaw_cli.PLUGIN_HOOKS)}" in out
+
+
+def test_the_banner_names_the_discovered_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".pathlayer").mkdir()
+    (tmp_path / ".pathlayer" / "config.json").write_text("{}", encoding="utf-8")
+    args = openclaw_cli.parse_args(["record", "--port", "0", "--runs-root", str(tmp_path / "runs")])
+
+    out = _banner(args, capsys)
+
+    assert f"Config     : {tmp_path / '.pathlayer' / 'config.json'}\n" in out
+
+
+def test_the_banner_names_the_config_file_from_the_environment_as_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pl.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("PATHLAYER_CONFIG", "pl.json")
+    args = openclaw_cli.parse_args(["record", "--port", "0", "--runs-root", str(tmp_path / "runs")])
+
+    out = _banner(args, capsys)
+
+    assert f"Config     : {tmp_path / 'pl.json'}\n" in out
+
+
+def test_the_banner_lists_every_hook_the_bundled_plugin_registers() -> None:
+    source = (openclaw_cli.PLUGIN_DIR / "index.js").read_text(encoding="utf-8")
+
+    def _strings(name: str) -> list[str]:
+        match = re.search(rf"const {name} = (\[[^\]]*\]|\"[^\"]*\");", source)
+        assert match is not None, name
+        return re.findall(r'"([a-z_]+)"', match.group(1))
+
+    registered = _strings("FORWARDED_HOOKS") + _strings("COMPACTION_HOOKS")
+    registered += _strings("DECISION_HOOK")
+    assert tuple(registered) == openclaw_cli.PLUGIN_HOOKS
+
+
 @_POSIX_ONLY
 def test_a_stop_signal_ends_the_wait_and_restores_the_handlers(
     monkeypatch: pytest.MonkeyPatch,

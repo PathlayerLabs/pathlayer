@@ -35,18 +35,20 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import IO
 
+from pathlayer import __version__
 from pathlayer.adapters.openclaw import DEFAULT_PORT
 from pathlayer.adapters.openclaw_recorder import (
     DEFAULT_MAX_IDENTICAL_IN_FLIGHT,
     OpenClawRunRecorder,
 )
 from pathlayer.adapters.openclaw_run_store import runs_root_from_env
-from pathlayer.config import ConfigError, PathlayerConfig, load_config
+from pathlayer.config import CONFIG_DIR, ConfigError, PathlayerConfig, _discover, load_config
 
 __all__ = [
     "DEFAULT_PLUGIN_DEST",
     "PLUGIN_DIR",
     "PLUGIN_FILES",
+    "PLUGIN_HOOKS",
     "PluginInstallError",
     "build_parser",
     "build_recorder",
@@ -60,6 +62,16 @@ __all__ = [
 #: The OpenClaw plugin shipped as package data, next to this module.
 PLUGIN_DIR = Path(__file__).resolve().parent / "openclaw_plugin"
 PLUGIN_FILES = ("index.js", "openclaw.plugin.json", "package.json")
+#: The hooks the bundled plugin registers (``openclaw_plugin/index.js``), in its order.
+PLUGIN_HOOKS = (
+    "before_agent_run",
+    "llm_output",
+    "after_tool_call",
+    "agent_end",
+    "before_compaction",
+    "after_compaction",
+    "before_tool_call",
+)
 #: OpenClaw scans this directory for plugins when its gateway starts.
 DEFAULT_PLUGIN_DEST = Path("~/.openclaw/extensions/pathlayer-plugin")
 
@@ -189,6 +201,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return build_parser().parse_args(argv)
 
 
+def _listener_config_path(path: str | None) -> Path | None:
+    """The config file the listener loads for ``path``; ``None`` means the defaults.
+
+    ``path`` given (``--config``, whose default is ``$PATHLAYER_CONFIG``): that
+    file. Otherwise the ``.pathlayer/config.*`` discovered in the working
+    directory, if any. Raises :class:`ConfigError` when discovery is ambiguous.
+    """
+    if path is not None:
+        return Path(path)
+    return _discover(Path.cwd())
+
+
 def load_listener_config(path: str | None) -> PathlayerConfig:
     """Load the Pathlayer config, or exit with a readable message.
 
@@ -199,6 +223,20 @@ def load_listener_config(path: str | None) -> PathlayerConfig:
         return load_config(path)
     except ConfigError as exc:
         raise SystemExit(f"invalid Pathlayer config: {exc}") from exc
+
+
+def _config_banner(path: str | None) -> str:
+    """Name the config file the listener loaded, as an absolute path, or the defaults."""
+    try:
+        source = _listener_config_path(path)
+    except ConfigError:  # pragma: no cover - load_listener_config already refused it
+        return "unknown"
+    if source is None:
+        return (
+            f"built-in defaults (no --config, no ${CONFIG_ENV}, "
+            f"no {Path.cwd() / CONFIG_DIR}/config.{{yaml,yml,json}})"
+        )
+    return str(source.absolute())
 
 
 def _concerns(error: OSError, root: Path) -> bool:
@@ -395,15 +433,12 @@ def run_record(args: argparse.Namespace, *, stop: threading.Event | None = None)
 
         def _announce() -> None:
             print("=" * 60)
-            print("Pathlayer OpenClaw recorder -- ready.")
+            print(f"Pathlayer {__version__} OpenClaw recorder -- ready.")
             print("=" * 60)
             print(f"Ingest URL : http://{_HOST}:{adapter.port}/ingest")
             print(f"Runs root  : {recorder.runs_root}")
-            print(f"Config     : {args.config or 'discovery (.pathlayer/config.*) or defaults'}")
-            print(
-                "Hooks      : before_agent_run, llm_output, after_tool_call, agent_end, "
-                "before_tool_call"
-            )
+            print(f"Config     : {_config_banner(args.config)}")
+            print(f"Hooks      : {', '.join(PLUGIN_HOOKS)}")
             if args.enforce:
                 print("Enforcement: on -- a STOP blocks the run's later tool calls")
             else:

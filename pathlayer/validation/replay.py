@@ -30,6 +30,11 @@ config is found like the OpenClaw listener's: ``$PATHLAYER_CONFIG``, then
 config it used. With the default policy ladder the only action is STOP, so
 "intervened" there is the recorder's ``stopped``; a config that enables lower
 tiers (WARN...) also counts those as interventions.
+
+Replay re-runs the detectors, not the adapter: a recorded ``trace.json`` keeps
+the translation of the Pathlayer version that recorded the run. A run recorded
+by 0.1.2 therefore still replays Pathlayer's own refusals as failed tool calls
+(the ``gate_refusal`` kind came later) and can still show their STOP.
 """
 
 from __future__ import annotations
@@ -366,6 +371,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="pathlayer-replay",
         description="Replay labeled traces through the pipeline and report detector quality.",
+        epilog=(
+            "A recorded trace.json keeps the event translation of the Pathlayer "
+            "version that recorded it: replay re-runs the detectors, not the adapter."
+        ),
     )
     parser.add_argument("path", help="trace file or directory of traces")
     parser.add_argument(

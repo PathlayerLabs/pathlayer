@@ -769,8 +769,11 @@ def build_run_report(run: RunDirectory) -> SessionReport:
         )
     error = manifest.get("error")
     if completed and manifest.get("outcome") == "error" and isinstance(error, str):
+        # OpenClaw's message may already end its sentence ("... (precheck).").
+        stripped = error.rstrip()
+        ended = stripped if stripped.endswith((".", "!", "?")) else f"{stripped}."
         notes.append(
-            f"OpenClaw reported an error on this run's last attempt: {error}. The run "
+            f"OpenClaw reported an error on this run's last attempt: {ended} The run "
             "reached an end, but not a successful one"
         )
     if manifest.get(INTERRUPTED_WHILE_AWAITING_RETRY) is True:
