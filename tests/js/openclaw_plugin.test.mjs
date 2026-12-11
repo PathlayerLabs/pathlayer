@@ -293,7 +293,7 @@ const endEvent = { success: true, runId: "run-a" };
 const endCtx = { runId: "run-a", sessionKey: "agent:main:s1", agentId: "main" };
 
 async function waitFor(predicate) {
-  const deadline = performance.now() + 2000;
+  const deadline = performance.now() + 4000;
   while (!predicate() && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -334,7 +334,7 @@ test("a note in the answer to agent_end is enqueued once, for the run's session"
   const workflow = { enqueueNextTurnInjection: fn };
   await endRun({ ok: true, decision: { next_turn_note: NOTE } }, { session: { workflow } });
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].injection, { sessionKey: "agent:main:s1", ...NOTE });
+  assert.deepEqual(calls[0].injection, { sessionKey: "agent:main:s1", agentId: "main", ...NOTE });
   assert.equal(calls[0].self, workflow);
   assert.ok(logs.some(([level, m]) => level === "info" && m.includes("enqueued for session")));
 });
@@ -379,5 +379,44 @@ test("an OpenClaw without the API skips the note with a log", async () => {
 test("a missing ttlMs falls back to the plugin's default, and a missing key is not invented", async () => {
   const { calls, fn } = recorder();
   await endRun({ ok: true, decision: { next_turn_note: { text: "x" } } }, { enqueueNextTurnInjection: fn });
-  assert.deepEqual(calls[0].injection, { sessionKey: "agent:main:s1", text: "x", ttlMs: _internals.NOTE_TTL_MS });
+  assert.deepEqual(calls[0].injection, {
+    sessionKey: "agent:main:s1",
+    agentId: "main",
+    text: "x",
+    ttlMs: _internals.NOTE_TTL_MS,
+  });
+});
+
+test("agentId is left out when the context has none", async () => {
+  const { calls, fn } = recorder();
+  const saved = { ...endCtx };
+  delete endCtx.agentId;
+  try {
+    await endRun({ ok: true, decision: { next_turn_note: NOTE } }, { enqueueNextTurnInjection: fn });
+  } finally {
+    Object.assign(endCtx, saved);
+  }
+  assert.equal(calls.length, 1);
+  assert.ok(!("agentId" in calls[0].injection));
+});
+
+test("an answer to agent_end that is not valid JSON is logged at warn with the run id", async () => {
+  respond = (_payload, res) => res.end("<html>not json");
+  logs.length = 0;
+  hooks.get("agent_end").handler(endEvent, endCtx);
+  await waitFor(() => logs.some(([, m]) => m.includes("note not received")));
+  const lost = logs.filter(([level, m]) => level === "warn" && m.includes("next-turn note not received for run run-a"));
+  assert.equal(lost.length, 1);
+  assert.ok(lost[0][1].includes("not valid JSON"));
+});
+
+test("an agent_end answer that times out is logged at warn once, with the run id", async () => {
+  respond = () => {}; // never answers
+  logs.length = 0;
+  hooks.get("agent_end").handler(endEvent, endCtx);
+  await waitFor(() => logs.some(([, m]) => m.includes("note not received")));
+  const lost = logs.filter(([level, m]) => level === "warn" && m.includes("next-turn note not received for run run-a"));
+  assert.equal(lost.length, 1);
+  assert.ok(lost[0][1].includes("no answer"));
+  _internals.resetReachability();
 });

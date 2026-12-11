@@ -137,6 +137,7 @@ async function post(api, payload, timeoutMs) {
 // Resolves, never rejects. With `wantNote`, resolves to the next-turn note the
 // listener attached to its answer, if any.
 async function forward(api, hook, event, ctx, { timeoutMs = SEND_TIMEOUT_MS, wantNote = false } = {}) {
+  let stage = "request";
   try {
     const response = await post(api, { hook, event, ctx }, timeoutMs);
     if (!response.ok) {
@@ -145,10 +146,16 @@ async function forward(api, hook, event, ctx, { timeoutMs = SEND_TIMEOUT_MS, wan
     }
     log(api, "info", `[pathlayer] forwarded ${hook}`);
     if (wantNote) {
+      stage = "answer";
       return (await response.json())?.decision?.next_turn_note;
     }
   } catch (err) {
     logDetail(api, `[pathlayer] failed to forward ${hook}: ${err}`);
+    if (wantNote) {
+      // A note could have been expected: say once that it is lost.
+      const reason = stage === "answer" ? "answer is not valid JSON" : `no answer: ${err?.name ?? err}`;
+      log(api, "warn", `[pathlayer] next-turn note not received for run ${runIdOf(event, ctx) ?? "unknown"} (${reason})`);
+    }
   }
   return undefined;
 }
@@ -187,6 +194,9 @@ async function enqueueNote(api, note, ctx) {
     const [enqueue, owner] = target;
     const ttlMs = Number.isFinite(note.ttlMs) && note.ttlMs > 0 ? note.ttlMs : NOTE_TTL_MS;
     const injection = { sessionKey, text: note.text, ttlMs };
+    if (typeof ctx?.agentId === "string" && ctx.agentId) {
+      injection.agentId = ctx.agentId;
+    }
     if (typeof note.idempotencyKey === "string" && note.idempotencyKey) {
       injection.idempotencyKey = note.idempotencyKey;
     }

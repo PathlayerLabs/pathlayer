@@ -244,27 +244,41 @@ python examples/openclaw_plugin/listen.py
 
 ## Next-turn note
 
-After a run ends **stopped by Pathlayer** with `--enforce`, the next turn of the
+After a run **stopped by Pathlayer** with `--enforce`, the next turn of the
 same session would otherwise start knowing nothing about it, and often retries
 the exact call that was blocked. The listener therefore answers that run's
 `agent_end` with a short note (`{"decision": {"next_turn_note": {...}}}`), and
 the plugin hands it to OpenClaw's `enqueueNextTurnInjection` for the session
 (`api.session.workflow`, else the deprecated flat `api.enqueueNextTurnInjection`;
-without either the note is skipped with a debug log). OpenClaw puts it in front
-of the model's prompt at the session's next turn; it is not a visible message.
+without either the note is skipped with a debug log). The OpenClaw 12.2 docs
+state that such an injection is added to the model prompt and not shown as a
+message; on 7.1 this is read from the source, not tested live.
 
 The note starts with `Pathlayer stopped your previous run:`, repeats the
-dossier's template text and fact counts, and ends by telling the agent not to
-repeat the same call unchanged, to tell the user what blocked it and to ask how
-to proceed. It is under 1 KB and carries no tool argument and no error text
-(same rules as the [resume dossier](#resume-dossier)). Its idempotency key is
-`pathlayer:<runId>` (a repeated `agent_end` enqueues nothing twice) and its TTL
-is one hour.
+dossier's template text, says how many calls Pathlayer blocked, and ends by
+telling the agent not to repeat the same call unchanged, to tell the user what
+blocked it and to ask how to proceed. It is under 1 KB and carries no tool
+argument, no error text and no proof/fact counts (same rules as the
+[resume dossier](#resume-dossier)). Its idempotency key is `pathlayer:<runId>`:
+a repeated `agent_end` of the same run does not enqueue a second note **while
+the first one is still pending**; once OpenClaw has consumed it, the key can be
+used again, so a late duplicate would enqueue it again. Its TTL is one hour.
+
+When a note is sent:
+
+- Pathlayer enforced the stop: `--enforce` is on **and** at least one tool call
+  was blocked because of the STOP. A STOP decision that blocked nothing (the
+  agent ended by itself) gets **no** note, since nothing blocked the model.
+- The stopped run ended normally, **or** its last attempt failed
+  (`success: false`, an error, or a last assistant `stopReason: "error"`). That
+  failed end leaves the run waiting for a retry that may never come, so the
+  same `agent_end` is answered with the note too. Building it writes nothing
+  and does not change the run's state.
 
 There is no note for a healthy run, for an error Pathlayer did not cause, for a
-recording without `--enforce`, or for a stopped run whose last attempt failed
-and may still be retried. Recording, analysis and replay are identical with or
-without the note: building it reads the finished run and writes nothing.
+recording without `--enforce`, or for a STOP that blocked no call. Recording,
+analysis and replay are identical with or without the note: building it reads
+the run's files and writes nothing.
 
 Limits:
 
@@ -273,6 +287,10 @@ Limits:
   OpenClaw never says why it refuses. The note is consumed once, at the next
   prompt build of that session, and consuming it does not prove the model saw it.
   Pathlayer does not journal the outcome: only the OpenClaw log has it.
+- **The note can be lost without a retry.** The plugin waits up to 2 s for the
+  listener's answer to `agent_end`. A timeout or an answer that is not valid JSON
+  is logged at warn (`[pathlayer] next-turn note not received for run <runId> (...)`)
+  and not retried.
 - **A new session key gets nothing.** The note is bound to the session key of
   the stopped run. A TUI `/new` changes it, and a reset or delete of the session
   discards a pending note.

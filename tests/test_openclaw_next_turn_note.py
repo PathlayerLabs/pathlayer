@@ -13,6 +13,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from pathlayer.adapters.openclaw_recorder import NEXT_TURN_NOTE_TTL_MS, OpenClawRunRecorder
 from pathlayer.adapters.openclaw_resume import MAX_NOTE_CHARS, next_turn_note
 from pathlayer.adapters.openclaw_run_store import RunStore
@@ -47,10 +49,22 @@ def _end(run_id: str, **event: Any) -> dict[str, Any]:
     return {"hook": "agent_end", "event": {"success": True, **event}, "ctx": _ctx(run_id)}
 
 
-def _loop(recorder: OpenClawRunRecorder, run_id: str) -> None:
+def _ask(run_id: str, index: int) -> dict[str, Any]:
+    return {
+        "hook": "before_tool_call",
+        "event": {"toolName": "read", "toolCallId": f"call-{index}", "runId": run_id},
+        "ctx": _ctx(run_id),
+    }
+
+
+def _loop(recorder: OpenClawRunRecorder, run_id: str, *, blocked: int = 3) -> None:
+    """A looping run: 8 identical reads reach the STOP, then ``blocked`` calls are asked about."""
     recorder.process_payload(_start(run_id))
     for index in range(8):
         recorder.process_payload(_read(run_id, index))
+    for index in range(100, 100 + blocked):
+        answer = recorder.decision(_ask(run_id, index))
+        assert answer is None or answer["block"] is True  # a passive recorder never blocks
 
 
 def _snapshot(root: Path) -> dict[str, str]:
@@ -82,6 +96,8 @@ def test_a_stopped_enforced_run_answers_its_end_with_a_note(tmp_path: Path) -> N
     assert "Do not repeat the same tool call unchanged" in text
     assert "report" in text.lower() or "tell the user" in text.lower()
     assert len(text) <= MAX_NOTE_CHARS < 1024
+    assert "Pathlayer blocked 3 tool call(s)" in text
+    assert "proven" not in text and "unproven" not in text
 
 
 def test_the_note_carries_no_raw_argument_and_no_secret(tmp_path: Path) -> None:
@@ -123,10 +139,63 @@ def test_an_error_that_pathlayer_did_not_cause_gives_no_note(tmp_path: Path) -> 
     assert recorder.decision(end) is None
 
 
-def test_a_stopped_run_waiting_for_a_retry_gives_no_note_yet(tmp_path: Path) -> None:
+def test_a_stop_that_blocked_no_call_gives_no_note(tmp_path: Path) -> None:
+    """Pathlayer decided to stop but never blocked anything: nothing blocked the model."""
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    _loop(recorder, "run-n", blocked=0)
+    end = _end("run-n")
+    recorder.process_payload(end)
+    manifest = RunStore(recorder.runs_root).resolve_run("run-n")
+    assert manifest is not None and manifest.read_manifest()["outcome"] == "stopped"
+    assert recorder.decision(end) is None
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"success": False},
+        {"success": False, "error": "rate limited"},
+        {"messages": [{"role": "assistant", "stopReason": "error", "errorMessage": "overloaded"}]},
+    ],
+    ids=["success-false", "error", "stop-reason-error"],
+)
+def test_a_stopped_run_whose_end_failed_gets_the_note_without_changing_its_state(
+    tmp_path: Path, event: dict[str, Any]
+) -> None:
     recorder = OpenClawRunRecorder(tmp_path, enforce=True)
     _loop(recorder, "run-r")
+    end = _end("run-r", **event)
+    recorder.process_payload(end)
+    run = RunStore(recorder.runs_root).resolve_run("run-r")
+    assert run is not None and run.read_manifest()["status"] == "awaiting_retry"
+    before = _snapshot(tmp_path)
+
+    note = _note(recorder.decision(end))
+
+    assert note["idempotencyKey"] == "pathlayer:run-r"
+    assert note["text"].startswith("Pathlayer stopped your previous run: ")
+    assert "Pathlayer blocked 3 tool call(s)" in note["text"]
+    assert SECRET not in note["text"] and "TOP-SECRET-ARG" not in note["text"]
+    assert _snapshot(tmp_path) == before
+    assert run.read_manifest()["status"] == "awaiting_retry"
+    # The run's later end carries the same key: OpenClaw dedups it while pending.
+    recorder.process_payload(_end("run-r"))
+    assert _note(recorder.decision(_end("run-r")))["idempotencyKey"] == "pathlayer:run-r"
+
+
+def test_a_failed_end_without_a_blocked_call_gives_no_note(tmp_path: Path) -> None:
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    _loop(recorder, "run-r", blocked=0)
     end = _end("run-r", success=False, error="rate limited")
+    recorder.process_payload(end)
+    assert recorder.decision(end) is None
+
+
+def test_a_failed_end_of_a_run_pathlayer_did_not_stop_gives_no_note(tmp_path: Path) -> None:
+    recorder = OpenClawRunRecorder(tmp_path, enforce=True)
+    recorder.process_payload(_start("run-q"))
+    recorder.process_payload(_read("run-q", 0))
+    end = _end("run-q", success=False, error="rate limited")
     recorder.process_payload(end)
     assert recorder.decision(end) is None
 
@@ -166,8 +235,13 @@ def test_enforcement_does_not_change_the_recording_the_note_is_built_from(tmp_pa
 def test_next_turn_note_ignores_every_cause_but_a_pathlayer_stop() -> None:
     assert next_turn_note({"why_stopped": {"cause": "openclaw_error", "detail": "x"}}) is None
     assert next_turn_note({}) is None
-    text = next_turn_note({"why_stopped": {"cause": "pathlayer_stop", "detail": "d" * 5000}})
+    text = next_turn_note(
+        {"why_stopped": {"cause": "pathlayer_stop", "detail": "d" * 5000, "stop_blocks": 2}}
+    )
     assert text is not None and len(text) <= MAX_NOTE_CHARS
+    decided_only = {"cause": "pathlayer_stop", "detail": "d", "stop_blocks": 0}
+    assert next_turn_note({"why_stopped": decided_only}) is None
+    assert next_turn_note({"why_stopped": {"cause": "pathlayer_stop", "detail": "d"}}) is None
 
 
 def test_the_listener_answers_the_http_end_with_the_note(tmp_path: Path) -> None:
@@ -188,6 +262,7 @@ def test_the_listener_answers_the_http_end_with_the_note(tmp_path: Path) -> None
         post(_start("run-a"))
         for index in range(8):
             post(_read("run-a", index))
+        assert post(_ask("run-a", 100))["decision"]["block"] is True
         answer = post(_end("run-a"))
         assert answer["decision"]["next_turn_note"]["idempotencyKey"] == "pathlayer:run-a"
         assert "decision" not in post(_start("run-b"))

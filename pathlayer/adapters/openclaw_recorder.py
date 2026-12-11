@@ -287,6 +287,13 @@ def _translate_recorded_payload(
     ]
 
 
+def _stopped_run_ended(manifest: dict[str, Any]) -> bool:
+    """A run Pathlayer stopped that has ended, or whose last attempt failed."""
+    if manifest.get("status") == AWAITING_RETRY_STATUS:
+        return manifest.get("stopped") is True
+    return manifest.get("status") == "completed" and manifest.get("outcome") == OUTCOME_STOPPED
+
+
 def _write_report(directory: RunDirectory) -> bool:
     """Write a run's OBS-2 report, never letting a failure escape the hook.
 
@@ -907,11 +914,16 @@ class OpenClawRunRecorder:
     def next_turn_note_for(self, payload: Any) -> dict[str, Any] | None:
         """Answer an ``agent_end`` with the note the session's next turn should get.
 
-        Only for a run that has just ended stopped by Pathlayer while enforcement
-        is on: ``{"next_turn_note": {"text", "idempotencyKey", "ttlMs"}}``. A
-        healthy run, an error, a passive recording, a run still waiting for a
-        retry and an unknown run get ``None``. It is read-only: nothing is
-        written, so the recording, its replay and every decision are unchanged.
+        Only while enforcement is on, for a run Pathlayer stopped *and* blocked a
+        call of (a STOP that blocked nothing gets none): ``{"next_turn_note":
+        {"text", "idempotencyKey", "ttlMs"}}``. That covers a run completed as
+        stopped and a stopped run whose failed ``agent_end`` left it
+        ``awaiting_retry`` (it may never be retried; the key makes a later end
+        of the same run a duplicate while the note is pending). A healthy run,
+        an error Pathlayer did not cause, a passive recording and an unknown run
+        get ``None``. It is read-only: nothing is written and the run's state
+        machine is untouched, so the recording, its replay and every decision
+        are unchanged.
         The text is built from the dossier's template lines (no argument, no
         error text); the plugin enqueues it in OpenClaw. Delivery is not observed.
         """
@@ -925,7 +937,7 @@ class OpenClawRunRecorder:
             if run is None:
                 return None
             manifest = run.read_manifest()
-            if manifest.get("status") != "completed" or manifest.get("outcome") != OUTCOME_STOPPED:
+            if not _stopped_run_ended(manifest):
                 return None
             dossier = build_resume_dossier(run)
             text = next_turn_note(dossier) if dossier is not None else None
