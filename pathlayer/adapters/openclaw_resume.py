@@ -79,6 +79,8 @@ MAX_TEXT_CHARS = 120
 MAX_STATEMENT_CHARS = 200
 # Groups of attempted calls, and blocked calls, listed one by one.
 MAX_LISTED = 20
+# The next-turn note stays far below OpenClaw's 32 KB limit for an injection.
+MAX_NOTE_CHARS = 900
 # Shown length of a params digest: enough to tell groups apart.
 DIGEST_CHARS = 12
 
@@ -347,6 +349,7 @@ def _section(
     at: Any = None,
     enforcement: str | None = None,
     tool_calls_after_stop: int | None = None,
+    stop_blocks: int | None = None,
     last_record_at: str | None = None,
     noticed_at: Any = None,
 ) -> dict[str, Any]:
@@ -362,6 +365,7 @@ def _section(
         "at": at if isinstance(at, str) else None,
         "enforcement": enforcement,
         "tool_calls_after_stop": tool_calls_after_stop,
+        "stop_blocks": stop_blocks,
         "last_record_at": last_record_at,
         "noticed_at": noticed_at if isinstance(noticed_at, str) else None,
     }
@@ -402,6 +406,7 @@ def _why_stopped(
             at=stop_at,
             enforcement=_enforcement(gate),
             tool_calls_after_stop=after_stop,
+            stop_blocks=stop_blocks(gate) if gate is not None and gate.enforced else 0,
         )
     if cause == CAUSE_ERROR:
         return _section(
@@ -699,6 +704,32 @@ def _summary(dossier: Mapping[str, Any]) -> list[str]:
         f"Pathlayer{ran_after}.",
         f"Decision needed: {dossier['options']['decision']}.",
     ]
+
+
+def next_turn_note(dossier: Mapping[str, Any]) -> str | None:
+    """The note an agent's next turn receives after Pathlayer stopped its run.
+
+    ``None`` unless Pathlayer *enforced* a STOP: the dossier's cause is a STOP
+    and the gate blocked at least one call because of it. A STOP decision that
+    blocked nothing ("decided to stop", not "stopped") gets no note: telling
+    the model something blocked it would be false. Built from the dossier's
+    template text and the blocked count: never a tool argument, an error text
+    or a path, and clipped to ``MAX_NOTE_CHARS``.
+    """
+    why = dossier.get("why_stopped")
+    if not isinstance(why, Mapping) or why.get("cause") != CAUSE_STOP:
+        return None
+    blocked = why.get("stop_blocks")
+    if not isinstance(blocked, int) or isinstance(blocked, bool) or blocked <= 0:
+        return None
+    detail = str(why.get("detail") or "it detected a failing pattern in the run")
+    note = (
+        f"Pathlayer stopped your previous run: {detail}. "
+        f"Pathlayer blocked {blocked} tool call(s) after the stop. "
+        "Do not repeat the same tool call unchanged. Tell the user what blocked "
+        "you and ask how to proceed."
+    )
+    return " ".join(note.split())[:MAX_NOTE_CHARS]
 
 
 def _last_attempt_error(raw: Sequence[Mapping[str, Any]]) -> str | None:
@@ -1023,6 +1054,7 @@ __all__ = [
     "build_resume_dossier",
     "mask_text",
     "needs_dossier",
+    "next_turn_note",
     "render_resume_markdown",
     "template_texts",
     "write_resume_dossier",

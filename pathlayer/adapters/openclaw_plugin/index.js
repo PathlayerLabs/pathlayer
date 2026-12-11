@@ -59,6 +59,17 @@ const COMPACTION_FIELDS = [
 ];
 const DECISION_HOOK = "before_tool_call";
 
+// `agent_end` is the one forward whose answer matters: after a run Pathlayer
+// stopped (enforce on), the listener answers it with a note for the session's
+// next turn. The forward is fire-and-forget for OpenClaw, but this plugin awaits
+// its own request, so the budget is larger than SEND_TIMEOUT_MS (the listener
+// has just finalized the run's files). It delays nothing: nobody waits for it
+// but the gate, which stops waiting after ORDERING_WAIT_MS.
+const END_HOOK = "agent_end";
+const END_TIMEOUT_MS = 2000;
+// Used when the listener's note carries no usable ttlMs: one hour.
+const NOTE_TTL_MS = 3_600_000;
+
 // The latest in-flight forward of each run.
 const inflight = new Map();
 
@@ -123,16 +134,81 @@ async function post(api, payload, timeoutMs) {
   return response;
 }
 
-async function forward(api, hook, event, ctx) {
+// Resolves, never rejects. With `wantNote`, resolves to the next-turn note the
+// listener attached to its answer, if any.
+async function forward(api, hook, event, ctx, { timeoutMs = SEND_TIMEOUT_MS, wantNote = false } = {}) {
+  let stage = "request";
   try {
-    const response = await post(api, { hook, event, ctx }, SEND_TIMEOUT_MS);
-    if (response.ok) {
-      log(api, "info", `[pathlayer] forwarded ${hook}`);
-    } else {
+    const response = await post(api, { hook, event, ctx }, timeoutMs);
+    if (!response.ok) {
       log(api, "warn", `[pathlayer] ${hook} rejected by Pathlayer: HTTP ${response.status}`);
+      return undefined;
+    }
+    log(api, "info", `[pathlayer] forwarded ${hook}`);
+    if (wantNote) {
+      stage = "answer";
+      return (await response.json())?.decision?.next_turn_note;
     }
   } catch (err) {
     logDetail(api, `[pathlayer] failed to forward ${hook}: ${err}`);
+    if (wantNote) {
+      // A note could have been expected: say once that it is lost.
+      const reason = stage === "answer" ? "answer is not valid JSON" : `no answer: ${err?.name ?? err}`;
+      log(api, "warn", `[pathlayer] next-turn note not received for run ${runIdOf(event, ctx) ?? "unknown"} (${reason})`);
+    }
+  }
+  return undefined;
+}
+
+// OpenClaw's `enqueueNextTurnInjection`: the workflow facade, else the
+// deprecated flat alias. Returns [function, owner] or undefined.
+function injectionApi(api) {
+  const workflow = api?.session?.workflow;
+  if (typeof workflow?.enqueueNextTurnInjection === "function") {
+    return [workflow.enqueueNextTurnInjection, workflow];
+  }
+  if (typeof api?.enqueueNextTurnInjection === "function") {
+    return [api.enqueueNextTurnInjection, api];
+  }
+  return undefined;
+}
+
+// Hands the listener's note to OpenClaw for the session's next turn. Fail
+// open: nothing here throws, and OpenClaw rejects silently (`enqueued: false`
+// for a policy refusal, a duplicate, a limit), so the result is logged.
+async function enqueueNote(api, note, ctx) {
+  try {
+    const sessionKey = ctx?.sessionKey;
+    if (typeof note?.text !== "string" || !note.text.trim()) {
+      return;
+    }
+    if (typeof sessionKey !== "string" || !sessionKey) {
+      logDetail(api, "[pathlayer] next-turn note skipped: agent_end carries no sessionKey");
+      return;
+    }
+    const target = injectionApi(api);
+    if (target === undefined) {
+      logDetail(api, "[pathlayer] next-turn note skipped: this OpenClaw has no enqueueNextTurnInjection");
+      return;
+    }
+    const [enqueue, owner] = target;
+    const ttlMs = Number.isFinite(note.ttlMs) && note.ttlMs > 0 ? note.ttlMs : NOTE_TTL_MS;
+    const injection = { sessionKey, text: note.text, ttlMs };
+    if (typeof ctx?.agentId === "string" && ctx.agentId) {
+      injection.agentId = ctx.agentId;
+    }
+    if (typeof note.idempotencyKey === "string" && note.idempotencyKey) {
+      injection.idempotencyKey = note.idempotencyKey;
+    }
+    const result = await enqueue.call(owner, injection);
+    log(
+      api,
+      "info",
+      `[pathlayer] next-turn note ${result?.enqueued === true ? "enqueued" : "NOT enqueued (enqueued: false)"}` +
+        ` for session ${sessionKey}`,
+    );
+  } catch (err) {
+    log(api, "warn", `[pathlayer] next-turn note failed: ${err}`);
   }
 }
 
@@ -154,6 +230,21 @@ function registerHook(api, hook, project = (event) => event) {
     hook,
     (event, ctx) => {
       track(runIdOf(event, ctx), forward(api, hook, project(event), ctx));
+    },
+    { timeoutMs: SEND_TIMEOUT_MS },
+  );
+}
+
+// Like registerHook, then enqueues the note the listener answers with. The
+// handler returns at once (OpenClaw does not wait for `agent_end`), and the
+// enqueue is chained apart from the tracked forward.
+function registerEndHook(api) {
+  api.on(
+    END_HOOK,
+    (event, ctx) => {
+      const sending = forward(api, END_HOOK, event, ctx, { timeoutMs: END_TIMEOUT_MS, wantNote: true });
+      track(runIdOf(event, ctx), sending);
+      sending.then((note) => (note === undefined ? undefined : enqueueNote(api, note, ctx)));
     },
     { timeoutMs: SEND_TIMEOUT_MS },
   );
@@ -261,7 +352,11 @@ const plugin = {
     "and blocks the tool calls of a run it stopped when the recorder enforces STOP.",
   register(api) {
     for (const hook of FORWARDED_HOOKS) {
-      registerHook(api, hook);
+      if (hook === END_HOOK) {
+        registerEndHook(api);
+      } else {
+        registerHook(api, hook);
+      }
     }
     for (const hook of COMPACTION_HOOKS) {
       registerHook(api, hook, compactionCounters);
@@ -286,6 +381,8 @@ export const _internals = {
   DECISION_HOOK_TIMEOUT_MS,
   ORDERING_WAIT_MS,
   SEND_TIMEOUT_MS,
+  END_TIMEOUT_MS,
+  NOTE_TTL_MS,
   resetReachability: () => {
     reachable = undefined;
   },

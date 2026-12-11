@@ -281,3 +281,142 @@ test("compaction hooks forward their counters, never the session history", async
     assert.deepEqual(received[0].ctx, { sessionKey: "s" });
   }
 });
+
+// --- next-turn note: what a run stopped by Pathlayer tells the session's next turn ---
+
+const NOTE = {
+  text: "Pathlayer stopped your previous run: identical calls. Do not repeat the same tool call unchanged.",
+  idempotencyKey: "pathlayer:run-a",
+  ttlMs: 3_600_000,
+};
+const endEvent = { success: true, runId: "run-a" };
+const endCtx = { runId: "run-a", sessionKey: "agent:main:s1", agentId: "main" };
+
+async function waitFor(predicate) {
+  const deadline = performance.now() + 4000;
+  while (!predicate() && performance.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+// Runs one agent_end against the listener answering `body`, with `apiShape`
+// merged onto the registered api for the duration; returns the enqueue calls.
+async function endRun(body, apiShape, { expectLog = "next-turn note" } = {}) {
+  respond = (_payload, res) => res.end(JSON.stringify(body));
+  logs.length = 0;
+  const saved = {};
+  for (const key of Object.keys(apiShape)) {
+    saved[key] = api[key];
+    api[key] = apiShape[key];
+  }
+  try {
+    hooks.get("agent_end").handler(endEvent, endCtx);
+    await waitFor(() => logs.some(([, m]) => m.includes(expectLog)));
+  } finally {
+    for (const key of Object.keys(apiShape)) {
+      if (saved[key] === undefined) delete api[key];
+      else api[key] = saved[key];
+    }
+  }
+}
+
+function recorder(result = { enqueued: true, id: "i", sessionKey: "agent:main:s1" }) {
+  const calls = [];
+  const fn = async function (injection) {
+    calls.push({ injection, self: this });
+    return result;
+  };
+  return { calls, fn };
+}
+
+test("a note in the answer to agent_end is enqueued once, for the run's session", async () => {
+  const { calls, fn } = recorder();
+  const workflow = { enqueueNextTurnInjection: fn };
+  await endRun({ ok: true, decision: { next_turn_note: NOTE } }, { session: { workflow } });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].injection, { sessionKey: "agent:main:s1", agentId: "main", ...NOTE });
+  assert.equal(calls[0].self, workflow);
+  assert.ok(logs.some(([level, m]) => level === "info" && m.includes("enqueued for session")));
+});
+
+test("no note, no enqueue", async () => {
+  const { calls, fn } = recorder();
+  await endRun({ ok: true }, { session: { workflow: { enqueueNextTurnInjection: fn } } }, {
+    expectLog: "forwarded agent_end",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(calls.length, 0);
+  assert.ok(!logs.some(([, m]) => m.includes("next-turn note")));
+});
+
+test("a throwing enqueue is logged at warn and never thrown", async () => {
+  const fn = async () => {
+    throw new Error("boom");
+  };
+  await endRun({ ok: true, decision: { next_turn_note: NOTE } }, { session: { workflow: { enqueueNextTurnInjection: fn } } });
+  assert.ok(logs.some(([level, m]) => level === "warn" && m.includes("next-turn note failed") && m.includes("boom")));
+});
+
+test("enqueued: false is logged, not an error", async () => {
+  const { calls, fn } = recorder({ enqueued: false, id: "", sessionKey: "agent:main:s1" });
+  await endRun({ ok: true, decision: { next_turn_note: NOTE } }, { session: { workflow: { enqueueNextTurnInjection: fn } } });
+  assert.equal(calls.length, 1);
+  assert.ok(logs.some(([level, m]) => level === "info" && m.includes("NOT enqueued")));
+});
+
+test("the deprecated flat API is the fallback", async () => {
+  const { calls, fn } = recorder();
+  await endRun({ ok: true, decision: { next_turn_note: NOTE } }, { enqueueNextTurnInjection: fn });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].injection.sessionKey, "agent:main:s1");
+});
+
+test("an OpenClaw without the API skips the note with a log", async () => {
+  await endRun({ ok: true, decision: { next_turn_note: NOTE } }, {}, { expectLog: "skipped" });
+  assert.ok(logs.some(([, m]) => m.includes("no enqueueNextTurnInjection")));
+});
+
+test("a missing ttlMs falls back to the plugin's default, and a missing key is not invented", async () => {
+  const { calls, fn } = recorder();
+  await endRun({ ok: true, decision: { next_turn_note: { text: "x" } } }, { enqueueNextTurnInjection: fn });
+  assert.deepEqual(calls[0].injection, {
+    sessionKey: "agent:main:s1",
+    agentId: "main",
+    text: "x",
+    ttlMs: _internals.NOTE_TTL_MS,
+  });
+});
+
+test("agentId is left out when the context has none", async () => {
+  const { calls, fn } = recorder();
+  const saved = { ...endCtx };
+  delete endCtx.agentId;
+  try {
+    await endRun({ ok: true, decision: { next_turn_note: NOTE } }, { enqueueNextTurnInjection: fn });
+  } finally {
+    Object.assign(endCtx, saved);
+  }
+  assert.equal(calls.length, 1);
+  assert.ok(!("agentId" in calls[0].injection));
+});
+
+test("an answer to agent_end that is not valid JSON is logged at warn with the run id", async () => {
+  respond = (_payload, res) => res.end("<html>not json");
+  logs.length = 0;
+  hooks.get("agent_end").handler(endEvent, endCtx);
+  await waitFor(() => logs.some(([, m]) => m.includes("note not received")));
+  const lost = logs.filter(([level, m]) => level === "warn" && m.includes("next-turn note not received for run run-a"));
+  assert.equal(lost.length, 1);
+  assert.ok(lost[0][1].includes("not valid JSON"));
+});
+
+test("an agent_end answer that times out is logged at warn once, with the run id", async () => {
+  respond = () => {}; // never answers
+  logs.length = 0;
+  hooks.get("agent_end").handler(endEvent, endCtx);
+  await waitFor(() => logs.some(([, m]) => m.includes("note not received")));
+  const lost = logs.filter(([level, m]) => level === "warn" && m.includes("next-turn note not received for run run-a"));
+  assert.equal(lost.length, 1);
+  assert.ok(lost[0][1].includes("no answer"));
+  _internals.resetReachability();
+});
