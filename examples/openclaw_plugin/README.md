@@ -16,6 +16,8 @@ OpenClaw Gateway (Node)
         ├── before_agent_run, llm_output, after_tool_call, agent_end,
         │   before_compaction, after_compaction (counters only)
         │     └── POST http://127.0.0.1:8787/ingest  (fire-and-forget)
+        ├── agent_end: same POST; the answer may carry a next-turn note, enqueued
+        │   in OpenClaw ([Next-turn note](#next-turn-note))
         └── before_tool_call
               └── POST .../ingest, awaited (fails open)  ->  allow, or block after a STOP
                     └── pathlayer-openclaw record  OR  listen.py (demo)
@@ -239,6 +241,49 @@ blocks anything):
 ```bash
 python examples/openclaw_plugin/listen.py
 ```
+
+## Next-turn note
+
+After a run ends **stopped by Pathlayer** with `--enforce`, the next turn of the
+same session would otherwise start knowing nothing about it, and often retries
+the exact call that was blocked. The listener therefore answers that run's
+`agent_end` with a short note (`{"decision": {"next_turn_note": {...}}}`), and
+the plugin hands it to OpenClaw's `enqueueNextTurnInjection` for the session
+(`api.session.workflow`, else the deprecated flat `api.enqueueNextTurnInjection`;
+without either the note is skipped with a debug log). OpenClaw puts it in front
+of the model's prompt at the session's next turn; it is not a visible message.
+
+The note starts with `Pathlayer stopped your previous run:`, repeats the
+dossier's template text and fact counts, and ends by telling the agent not to
+repeat the same call unchanged, to tell the user what blocked it and to ask how
+to proceed. It is under 1 KB and carries no tool argument and no error text
+(same rules as the [resume dossier](#resume-dossier)). Its idempotency key is
+`pathlayer:<runId>` (a repeated `agent_end` enqueues nothing twice) and its TTL
+is one hour.
+
+There is no note for a healthy run, for an error Pathlayer did not cause, for a
+recording without `--enforce`, or for a stopped run whose last attempt failed
+and may still be retried. Recording, analysis and replay are identical with or
+without the note: building it reads the finished run and writes nothing.
+
+Limits:
+
+- **Delivery is not acknowledged.** The plugin logs OpenClaw's `enqueued`
+  answer (`[pathlayer] next-turn note enqueued ...` or `NOT enqueued`), and
+  OpenClaw never says why it refuses. The note is consumed once, at the next
+  prompt build of that session, and consuming it does not prove the model saw it.
+  Pathlayer does not journal the outcome: only the OpenClaw log has it.
+- **A new session key gets nothing.** The note is bound to the session key of
+  the stopped run. A TUI `/new` changes it, and a reset or delete of the session
+  discards a pending note.
+- **OpenClaw policy can refuse it.** `plugins.entries.<id>.hooks.allowPromptInjection: false`
+  (2026.7 and 2026.10) or `allowPromptModification: false` (2026.12) makes
+  `enqueued` false. It is allowed by default.
+- **What was verified.** The API shape, limits (32 KB, 32 pending per session)
+  and policy names above were read in the OpenClaw sources of 2026.7.1-2,
+  2026.10.10 and 2026.12.2; nothing was run against a live OpenClaw. That the
+  note reaches the model at the next turn, and that it stays out of the visible
+  message, is deduced from that code and not yet observed live.
 
 ## Run one test task
 

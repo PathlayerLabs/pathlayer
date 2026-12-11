@@ -79,6 +79,8 @@ MAX_TEXT_CHARS = 120
 MAX_STATEMENT_CHARS = 200
 # Groups of attempted calls, and blocked calls, listed one by one.
 MAX_LISTED = 20
+# The next-turn note stays far below OpenClaw's 32 KB limit for an injection.
+MAX_NOTE_CHARS = 900
 # Shown length of a params digest: enough to tell groups apart.
 DIGEST_CHARS = 12
 
@@ -701,6 +703,29 @@ def _summary(dossier: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def next_turn_note(dossier: Mapping[str, Any]) -> str | None:
+    """The note an agent's next turn receives after Pathlayer stopped its run.
+
+    ``None`` unless the dossier's cause is a Pathlayer STOP. Built from the
+    dossier's template text and counts (the same lines as :func:`_summary`):
+    never a tool argument, an error text or a path, and clipped to
+    ``MAX_NOTE_CHARS``. It is advice to the model, not a claim about the run
+    beyond what the dossier proves.
+    """
+    why = dossier.get("why_stopped")
+    if not isinstance(why, Mapping) or why.get("cause") != CAUSE_STOP:
+        return None
+    summary = dossier.get("summary")
+    counts = summary[1] if isinstance(summary, list) and len(summary) > 1 else ""
+    detail = str(why.get("detail") or "it detected a failing pattern in the run")
+    note = (
+        f"Pathlayer stopped your previous run: {detail}. {counts} "
+        "Do not repeat the same tool call unchanged. Tell the user what blocked "
+        "you and ask how to proceed."
+    )
+    return " ".join(note.split())[:MAX_NOTE_CHARS]
+
+
 def _last_attempt_error(raw: Sequence[Mapping[str, Any]]) -> str | None:
     for record in reversed(raw):
         payload = record.get("payload")
@@ -1023,6 +1048,7 @@ __all__ = [
     "build_resume_dossier",
     "mask_text",
     "needs_dossier",
+    "next_turn_note",
     "render_resume_markdown",
     "template_texts",
     "write_resume_dossier",
