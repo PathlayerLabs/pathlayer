@@ -59,8 +59,47 @@ const COMPACTION_FIELDS = [
 ];
 const DECISION_HOOK = "before_tool_call";
 
+// The next-turn note reaches OpenClaw at the earliest moment Pathlayer can
+// hand it over, because OpenClaw does NOT await `agent_end`: the next turn's
+// prompt may be built before that answer is processed.
+//  1. The gate: the first `before_tool_call` of a stopped run that Pathlayer
+//     blocks is answered with the note. OpenClaw awaits that hook, so the note
+//     is queued before the turn can end, hence before any next turn exists.
+//  2. `agent_end`, the fallback (a gate answer that was lost or carried no
+//     note): the listener answers it with the same note, same key. The forward
+//     is fire-and-forget for OpenClaw, but this plugin awaits its own request,
+//     so the budget is larger than SEND_TIMEOUT_MS (the listener has just
+//     finalized the run's files). It delays nothing: nobody waits for it but
+//     the gate, which stops waiting after ORDERING_WAIT_MS.
+// Either way the note is enqueued at most once per run by this plugin: OpenClaw
+// dedupes an idempotencyKey only among PENDING injections, so a note a turn has
+// already consumed would otherwise be queued again for the turn after.
+const END_HOOK = "agent_end";
+const END_TIMEOUT_MS = 2000;
+// The most the gate waits for OpenClaw to accept the note, before answering the
+// block. Far below DECISION_HOOK_TIMEOUT_MS together with the other waits.
+const ENQUEUE_WAIT_MS = 1000;
+// Used when the listener's note carries no usable ttlMs: one hour.
+const NOTE_TTL_MS = 3_600_000;
+
 // The latest in-flight forward of each run.
 const inflight = new Map();
+
+// Notes this plugin has handed (or is handing) to OpenClaw, by idempotency key:
+// at most one enqueue per run. Bounded: the oldest keys are forgotten first.
+const MAX_NOTED_RUNS = 512;
+const noted = new Set();
+
+function claimNote(key) {
+  if (noted.has(key)) {
+    return false;
+  }
+  noted.add(key);
+  if (noted.size > MAX_NOTED_RUNS) {
+    noted.delete(noted.values().next().value);
+  }
+  return true;
+}
 
 function log(api, level, message) {
   try {
@@ -123,16 +162,93 @@ async function post(api, payload, timeoutMs) {
   return response;
 }
 
-async function forward(api, hook, event, ctx) {
+// Resolves, never rejects. With `wantNote`, resolves to the next-turn note the
+// listener attached to its answer, if any.
+async function forward(api, hook, event, ctx, { timeoutMs = SEND_TIMEOUT_MS, wantNote = false } = {}) {
+  let stage = "request";
   try {
-    const response = await post(api, { hook, event, ctx }, SEND_TIMEOUT_MS);
-    if (response.ok) {
-      log(api, "info", `[pathlayer] forwarded ${hook}`);
-    } else {
+    const response = await post(api, { hook, event, ctx }, timeoutMs);
+    if (!response.ok) {
       log(api, "warn", `[pathlayer] ${hook} rejected by Pathlayer: HTTP ${response.status}`);
+      return undefined;
+    }
+    log(api, "info", `[pathlayer] forwarded ${hook}`);
+    if (wantNote) {
+      stage = "answer";
+      return (await response.json())?.decision?.next_turn_note;
     }
   } catch (err) {
     logDetail(api, `[pathlayer] failed to forward ${hook}: ${err}`);
+    if (wantNote) {
+      // A note could have been expected: say once that it is lost.
+      const reason = stage === "answer" ? "answer is not valid JSON" : `no answer: ${err?.name ?? err}`;
+      log(api, "warn", `[pathlayer] next-turn note not received for run ${runIdOf(event, ctx) ?? "unknown"} (${reason})`);
+    }
+  }
+  return undefined;
+}
+
+// OpenClaw's `enqueueNextTurnInjection`: the workflow facade, else the
+// deprecated flat alias. Returns [function, owner] or undefined.
+function injectionApi(api) {
+  const workflow = api?.session?.workflow;
+  if (typeof workflow?.enqueueNextTurnInjection === "function") {
+    return [workflow.enqueueNextTurnInjection, workflow];
+  }
+  if (typeof api?.enqueueNextTurnInjection === "function") {
+    return [api.enqueueNextTurnInjection, api];
+  }
+  return undefined;
+}
+
+// Hands the listener's note to OpenClaw for the session's next turn. Fail
+// open: nothing here throws, and OpenClaw rejects silently (`enqueued: false`
+// for a policy refusal, a duplicate, a limit), so the result is logged.
+async function enqueueNote(api, note, ctx) {
+  const key = typeof note?.idempotencyKey === "string" && note.idempotencyKey ? note.idempotencyKey : undefined;
+  if (key !== undefined && !claimNote(key)) {
+    logDetail(api, `[pathlayer] next-turn note ${key} already handed to OpenClaw`);
+    return;
+  }
+  let handed = false;
+  try {
+    const sessionKey = ctx?.sessionKey;
+    if (typeof note?.text !== "string" || !note.text.trim()) {
+      return;
+    }
+    if (typeof sessionKey !== "string" || !sessionKey) {
+      logDetail(api, "[pathlayer] next-turn note skipped: agent_end carries no sessionKey");
+      return;
+    }
+    const target = injectionApi(api);
+    if (target === undefined) {
+      logDetail(api, "[pathlayer] next-turn note skipped: this OpenClaw has no enqueueNextTurnInjection");
+      return;
+    }
+    const [enqueue, owner] = target;
+    const ttlMs = Number.isFinite(note.ttlMs) && note.ttlMs > 0 ? note.ttlMs : NOTE_TTL_MS;
+    const injection = { sessionKey, text: note.text, ttlMs };
+    if (typeof ctx?.agentId === "string" && ctx.agentId) {
+      injection.agentId = ctx.agentId;
+    }
+    if (typeof note.idempotencyKey === "string" && note.idempotencyKey) {
+      injection.idempotencyKey = note.idempotencyKey;
+    }
+    const result = await enqueue.call(owner, injection);
+    handed = true;
+    log(
+      api,
+      "info",
+      `[pathlayer] next-turn note ${result?.enqueued === true ? "enqueued" : "NOT enqueued (enqueued: false)"}` +
+        ` for session ${sessionKey}`,
+    );
+  } catch (err) {
+    log(api, "warn", `[pathlayer] next-turn note failed: ${err}`);
+  } finally {
+    if (!handed && key !== undefined) {
+      // Not accepted (an error, no sessionKey, no API): a later answer may try.
+      noted.delete(key);
+    }
   }
 }
 
@@ -154,6 +270,21 @@ function registerHook(api, hook, project = (event) => event) {
     hook,
     (event, ctx) => {
       track(runIdOf(event, ctx), forward(api, hook, project(event), ctx));
+    },
+    { timeoutMs: SEND_TIMEOUT_MS },
+  );
+}
+
+// Like registerHook, then enqueues the note the listener answers with. The
+// handler returns at once (OpenClaw does not wait for `agent_end`), and the
+// enqueue is chained apart from the tracked forward.
+function registerEndHook(api) {
+  api.on(
+    END_HOOK,
+    (event, ctx) => {
+      const sending = forward(api, END_HOOK, event, ctx, { timeoutMs: END_TIMEOUT_MS, wantNote: true });
+      track(runIdOf(event, ctx), sending);
+      sending.then((note) => (note === undefined ? undefined : enqueueNote(api, note, ctx)));
     },
     { timeoutMs: SEND_TIMEOUT_MS },
   );
@@ -245,6 +376,10 @@ async function decide(api, event, ctx) {
           ? decision.blockReason
           : "Pathlayer stopped this run.";
       log(api, "warn", `[pathlayer] blocked ${event?.toolName}: ${reason}`);
+      if (decision.next_turn_note !== undefined) {
+        // OpenClaw awaits this hook: queue the note before the block is answered.
+        await Promise.race([enqueueNote(api, decision.next_turn_note, ctx), delay(ENQUEUE_WAIT_MS)]);
+      }
       return { block: true, blockReason: reason };
     }
   } catch (err) {
@@ -261,7 +396,11 @@ const plugin = {
     "and blocks the tool calls of a run it stopped when the recorder enforces STOP.",
   register(api) {
     for (const hook of FORWARDED_HOOKS) {
-      registerHook(api, hook);
+      if (hook === END_HOOK) {
+        registerEndHook(api);
+      } else {
+        registerHook(api, hook);
+      }
     }
     for (const hook of COMPACTION_HOOKS) {
       registerHook(api, hook, compactionCounters);
@@ -286,6 +425,10 @@ export const _internals = {
   DECISION_HOOK_TIMEOUT_MS,
   ORDERING_WAIT_MS,
   SEND_TIMEOUT_MS,
+  END_TIMEOUT_MS,
+  ENQUEUE_WAIT_MS,
+  NOTE_TTL_MS,
+  resetNotes: () => noted.clear(),
   resetReachability: () => {
     reachable = undefined;
   },

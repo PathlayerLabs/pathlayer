@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-_NODE_TESTS = Path(__file__).resolve().parent / "js" / "openclaw_plugin.test.mjs"
+_JS = Path(__file__).resolve().parent / "js"
+_NODE_TESTS = [_JS / "openclaw_plugin.test.mjs", _JS / "openclaw_next_turn_ordering.test.mjs"]
 
 
 def test_openclaw_plugin_gate() -> None:
@@ -27,6 +28,6 @@ def test_openclaw_plugin_gate() -> None:
     if int(version.lstrip("v").split(".")[0]) < 18:
         pytest.skip(f"the plugin needs Node.js 18+ (fetch, AbortSignal.timeout), found {version}")
     completed = subprocess.run(
-        [node, "--test", str(_NODE_TESTS)], capture_output=True, text=True, timeout=120
+        [node, "--test", *map(str, _NODE_TESTS)], capture_output=True, text=True, timeout=120
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr

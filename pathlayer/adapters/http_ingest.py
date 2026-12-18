@@ -58,6 +58,9 @@ Translator = Callable[[Any], list[ToolEvent]]
 # under the same lock, so it sees every event ingested before its request.
 # A raising decider is logged and answered with no decision: a forwarder that
 # acts on decisions must treat their absence as "allow" (fail open).
+# ``deferred_deciders`` have the same contract but run after the lock is
+# released, only for a request the ``deciders`` left without a decision: they
+# see every event ingested before their request, not only those.
 Decider = Callable[[Any], Mapping[str, Any] | None]
 
 
@@ -127,6 +130,7 @@ class HttpIngestAdapter(Adapter):
         host: str = "127.0.0.1",
         port: int = 0,
         deciders: Mapping[str, Decider] | None = None,
+        deferred_deciders: Mapping[str, Decider] | None = None,
     ) -> None:
         super().__init__(sink)
         if not translators:
@@ -139,6 +143,7 @@ class HttpIngestAdapter(Adapter):
             )
         self._translators = dict(translators)
         self._deciders = dict(deciders or {})
+        self._deferred_deciders = dict(deferred_deciders or {})
         self._host = host
         self._requested_port = port
         self._server: ThreadingHTTPServer | None = None
@@ -204,14 +209,22 @@ class HttpIngestAdapter(Adapter):
                 event.ts = self._ts
                 self._ts += 1
                 self.emit(event)
-            decider = self._deciders.get(source)
-            if decider is None:
-                return None
-            try:
-                return decider(payload)
-            except Exception:
-                logger.exception("decider for source=%r failed; answering no decision", source)
-                return None
+            decision = self._decide(self._deciders.get(source), source, payload)
+        if decision is not None:
+            return decision
+        # Outside the lock: a slow answer (one that reads a run's files) must
+        # not hold up every other request, a gate query above all.
+        return self._decide(self._deferred_deciders.get(source), source, payload)
+
+    @staticmethod
+    def _decide(decider: Decider | None, source: str, payload: Any) -> Mapping[str, Any] | None:
+        if decider is None:
+            return None
+        try:
+            return decider(payload)
+        except Exception:
+            logger.exception("decider for source=%r failed; answering no decision", source)
+            return None
 
 
 def _make_handler(adapter: HttpIngestAdapter) -> type[BaseHTTPRequestHandler]:

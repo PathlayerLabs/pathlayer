@@ -80,6 +80,7 @@ from pathlayer.adapters.openclaw_lifecycle import (
     extract_openclaw_context,
     extract_openclaw_run_id,
 )
+from pathlayer.adapters.openclaw_readable import detector_meaning
 from pathlayer.adapters.openclaw_report import (
     COST_BUDGET_DISABLED,
     COST_BUDGET_ENABLED,
@@ -89,7 +90,12 @@ from pathlayer.adapters.openclaw_report import (
     tick_columns,
     write_run_report,
 )
-from pathlayer.adapters.openclaw_resume import write_resume_dossier
+from pathlayer.adapters.openclaw_resume import (
+    build_resume_dossier,
+    next_turn_note,
+    stop_note_text,
+    write_resume_dossier,
+)
 from pathlayer.adapters.openclaw_run_store import (
     ENDED_BY_NEXT_RUN,
     INTERRUPTED_WHILE_AWAITING_RETRY,
@@ -162,6 +168,8 @@ GATE_REFUSAL_KIND_KEY = "gate_refusal_kind"
 OUTCOME_OK = "ok"
 OUTCOME_ERROR = "error"
 OUTCOME_STOPPED = "stopped"
+# How long OpenClaw keeps an unconsumed next-turn note: one hour.
+NEXT_TURN_NOTE_TTL_MS = 3_600_000
 OUTCOME_UNKNOWN = "unknown"
 
 
@@ -279,6 +287,26 @@ def _translate_recorded_payload(
             metadata=dict(metadata),
         )
     ]
+
+
+def _next_turn_note(run_id: str, stop_reason: str | None) -> dict[str, Any]:
+    """The note answer for a run Pathlayer stopped: text, idempotency key, TTL.
+
+    The key is the run's, so every moment a note is built for it (the first
+    blocked call, the end of the run) hands OpenClaw the same injection.
+    """
+    return {
+        "text": stop_note_text(detector_meaning(stop_reason or "")),
+        "idempotencyKey": f"pathlayer:{run_id}",
+        "ttlMs": NEXT_TURN_NOTE_TTL_MS,
+    }
+
+
+def _stopped_run_ended(manifest: dict[str, Any]) -> bool:
+    """A run Pathlayer stopped that has ended, or whose last attempt failed."""
+    if manifest.get("status") == AWAITING_RETRY_STATUS:
+        return manifest.get("stopped") is True
+    return manifest.get("status") == "completed" and manifest.get("outcome") == OUTCOME_STOPPED
 
 
 def _write_report(directory: RunDirectory) -> bool:
@@ -817,7 +845,10 @@ class OpenClawRunRecorder:
         gets ``{"block": True, "blockReason": ...}``; any other run, an unknown
         run, a finished run and any other hook get ``None``. A run waiting for
         another attempt after a failed ``agent_end`` is not finished: its next
-        attempt's tool calls stay blocked.
+        attempt's tool calls stay blocked. A block caused by a STOP also carries
+        ``"next_turn_note"`` (text, idempotency key, TTL): OpenClaw awaits this
+        hook, so the note can be queued before the turn ends and before any next
+        turn's prompt is built. A block by the identical-call cap carries none.
 
         Every query about a run being recorded is logged with its answer in the
         run's ``gate.jsonl`` (see :meth:`_log_gate`), with or without
@@ -846,10 +877,12 @@ class OpenClawRunRecorder:
                 return None
             stopped = active.pipeline.stopped
             reason: str | None = None
+            stop_reason: str | None = None
             identical = 0
             if stopped:
                 post_mortem = active.pipeline.post_mortem
                 reason = post_mortem.reason if post_mortem is not None else "stop"
+                stop_reason = post_mortem.reason if post_mortem is not None else None
             elif isinstance(digest, str) and digest and self._max_identical_in_flight:
                 identical = sum(1 for other in active.in_flight.values() if other == digest)
                 if identical >= self._max_identical_in_flight:
@@ -880,12 +913,79 @@ class OpenClawRunRecorder:
                     "running: use its result and do not call it again."
                 ),
             }
-        return {
+        answer: dict[str, Any] = {
             "block": True,
             "blockReason": (
                 f"Pathlayer stopped this run ({reason}). Do not call more tools: "
                 "report your progress and what blocked you."
             ),
+        }
+        # An enforced STOP just blocked a call: the note for the session's next
+        # turn rides on this answer. OpenClaw awaits the gate but not
+        # ``agent_end``, so this is the earliest point the note can be queued
+        # before the next turn's prompt is built. Built outside the run's lock,
+        # from facts read under it: no dossier, no file.
+        answer["next_turn_note"] = _next_turn_note(run_id, stop_reason)
+        return answer
+
+    def decision(self, payload: Any) -> dict[str, Any] | None:
+        """The answer to one ingest request: a gate decision, or a next-turn note.
+
+        A ``before_tool_call`` query gets :meth:`tool_call_decision`'s answer; an
+        ``agent_end`` gets :meth:`next_turn_note_for`'s. Any other hook gets none.
+        The HTTP listener does not call this: it runs the two halves apart, the
+        gate under the ingest lock and the note after releasing it (see
+        :meth:`attach_http`).
+        """
+        if classify_openclaw_hook(payload) is OpenClawHookKind.RUN_END:
+            return self.next_turn_note_for(payload)
+        return self.tool_call_decision(payload)
+
+    def next_turn_note_for(self, payload: Any) -> dict[str, Any] | None:
+        """Answer an ``agent_end`` with the note the session's next turn should get.
+
+        Only while enforcement is on, for a run Pathlayer stopped *and* blocked a
+        call of (a STOP that blocked nothing gets none): ``{"next_turn_note":
+        {"text", "idempotencyKey", "ttlMs"}}``. That covers a run completed as
+        stopped and a stopped run whose failed ``agent_end`` left it
+        ``awaiting_retry`` (it may never be retried; the key makes a later end
+        of the same run a duplicate while the note is pending). This is the
+        fallback: the same note already rides on the first blocked call's gate
+        answer (:meth:`tool_call_decision`), which OpenClaw awaits, unlike
+        ``agent_end``. A healthy run,
+        an error Pathlayer did not cause, a passive recording and an unknown run
+        get ``None``. It is read-only: nothing is written and the run's state
+        machine is untouched, so the recording, its replay and every decision
+        are unchanged.
+        The text is built from the dossier's template lines (no argument, no
+        error text); the plugin enqueues it in OpenClaw. Delivery is not observed.
+        """
+        if not self._enforce or classify_openclaw_hook(payload) is not OpenClawHookKind.RUN_END:
+            return None
+        run_id = extract_openclaw_run_id(payload)
+        if run_id is None:
+            return None
+        try:
+            run = self._store.resolve_run(run_id)
+            if run is None:
+                return None
+            manifest = run.read_manifest()
+            if not _stopped_run_ended(manifest):
+                return None
+            dossier = build_resume_dossier(run)
+            text = next_turn_note(dossier) if dossier is not None else None
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("could not build the next-turn note of run %r", run_id, exc_info=True)
+            return None
+        if text is None:
+            return None
+        logger.info("next-turn note for the session of OpenClaw run %r", run_id)
+        return {
+            "next_turn_note": {
+                "text": text,
+                "idempotencyKey": f"pathlayer:{run_id}",
+                "ttlMs": NEXT_TURN_NOTE_TTL_MS,
+            }
         }
 
     def _log_gate(
@@ -934,7 +1034,9 @@ class OpenClawRunRecorder:
     def attach_http(self, *, host: str = "127.0.0.1", port: int = 0) -> HttpIngestAdapter:
         """Start loopback ingest that routes payloads to this recorder.
 
-        Responses carry :meth:`tool_call_decision`'s answer under ``decision``.
+        Responses carry :meth:`decision`'s answer under ``decision``: the gate's answer
+        to a ``before_tool_call`` query, a next-turn note for the ``agent_end`` of a
+        run Pathlayer stopped.
         """
 
         def _ingest_translator(payload: Any) -> list[ToolEvent]:
@@ -946,7 +1048,11 @@ class OpenClawRunRecorder:
             translators={SOURCE: _ingest_translator},
             host=host,
             port=port,
+            # The gate answers under the adapter's lock, which orders it after
+            # every event already ingested. The note of an ``agent_end`` rebuilds
+            # a dossier from the run's files: it runs after the lock is released.
             deciders={SOURCE: self.tool_call_decision},
+            deferred_deciders={SOURCE: self.next_turn_note_for},
         )
         adapter.attach()
         return adapter
