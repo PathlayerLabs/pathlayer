@@ -339,6 +339,42 @@ def test_a_failing_decider_answers_no_decision(caplog: pytest.LogCaptureFixture)
     assert any("decider for source='x' failed" in record.message for record in caplog.records)
 
 
+def test_a_deferred_decider_runs_outside_the_lock_and_only_without_a_decision(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    locked_during: list[bool] = []
+
+    def _deferred(payload: Any) -> dict[str, Any] | None:
+        locked_during.append(adapter._lock.locked())
+        if payload.get("tool") == "boom":
+            raise RuntimeError("deferred down")
+        return {"late": payload["tool"]}
+
+    adapter = HttpIngestAdapter(
+        lambda _e: None,
+        translators={"x": _echo_translator},
+        deciders={"x": lambda p: {"first": True} if p["tool"] == "gate" else None},
+        deferred_deciders={"x": _deferred},
+    )
+    adapter.attach()
+    try:
+        assert _post(adapter.port, {"source": "x", "payload": {"tool": "gate"}})[1] == {
+            "ok": True,
+            "decision": {"first": True},
+        }
+        assert locked_during == []  # the in-lock decision wins: nothing deferred
+        assert _post(adapter.port, {"source": "x", "payload": {"tool": "end"}})[1] == {
+            "ok": True,
+            "decision": {"late": "end"},
+        }
+        with caplog.at_level(logging.ERROR, logger="pathlayer.adapters.http_ingest"):
+            status, body = _post(adapter.port, {"source": "x", "payload": {"tool": "boom"}})
+    finally:
+        adapter.detach()
+    assert (status, body) == (200, {"ok": True})  # fails open like any decider
+    assert locked_during == [False, False]
+
+
 def test_translator_returning_multiple_events_are_all_emitted_in_order() -> None:
     def _fan_out(payload: Any) -> list[ToolEvent]:
         return [ToolEvent(tool=f"tool-{i}") for i in range(payload["n"])]

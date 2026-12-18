@@ -722,10 +722,21 @@ def next_turn_note(dossier: Mapping[str, Any]) -> str | None:
     blocked = why.get("stop_blocks")
     if not isinstance(blocked, int) or isinstance(blocked, bool) or blocked <= 0:
         return None
-    detail = str(why.get("detail") or "it detected a failing pattern in the run")
+    return stop_note_text(why.get("detail"))
+
+
+def stop_note_text(detail: Any) -> str:
+    """The note's text for a run Pathlayer stopped, for the cause ``detail``.
+
+    Shared by the two moments a note is built: the first blocked call (the
+    gate, from the live run) and the end of the run (from the dossier). It
+    states no count: at the first block the number of blocked calls is not
+    final, and a count that is only true later would be wrong when it is read.
+    """
+    text = str(detail or "it detected a failing pattern in the run")
     note = (
-        f"Pathlayer stopped your previous run: {detail}. "
-        f"Pathlayer blocked {blocked} tool call(s) after the stop. "
+        f"Pathlayer stopped your previous run: {text}. "
+        "Pathlayer blocked tool calls after the stop. "
         "Do not repeat the same tool call unchanged. Tell the user what blocked "
         "you and ask how to proceed."
     )
@@ -1056,6 +1067,7 @@ __all__ = [
     "needs_dossier",
     "next_turn_note",
     "render_resume_markdown",
+    "stop_note_text",
     "template_texts",
     "write_resume_dossier",
 ]
