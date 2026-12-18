@@ -59,19 +59,47 @@ const COMPACTION_FIELDS = [
 ];
 const DECISION_HOOK = "before_tool_call";
 
-// `agent_end` is the one forward whose answer matters: after a run Pathlayer
-// stopped (enforce on), the listener answers it with a note for the session's
-// next turn. The forward is fire-and-forget for OpenClaw, but this plugin awaits
-// its own request, so the budget is larger than SEND_TIMEOUT_MS (the listener
-// has just finalized the run's files). It delays nothing: nobody waits for it
-// but the gate, which stops waiting after ORDERING_WAIT_MS.
+// The next-turn note reaches OpenClaw at the earliest moment Pathlayer can
+// hand it over, because OpenClaw does NOT await `agent_end`: the next turn's
+// prompt may be built before that answer is processed.
+//  1. The gate: the first `before_tool_call` of a stopped run that Pathlayer
+//     blocks is answered with the note. OpenClaw awaits that hook, so the note
+//     is queued before the turn can end, hence before any next turn exists.
+//  2. `agent_end`, the fallback (a gate answer that was lost or carried no
+//     note): the listener answers it with the same note, same key. The forward
+//     is fire-and-forget for OpenClaw, but this plugin awaits its own request,
+//     so the budget is larger than SEND_TIMEOUT_MS (the listener has just
+//     finalized the run's files). It delays nothing: nobody waits for it but
+//     the gate, which stops waiting after ORDERING_WAIT_MS.
+// Either way the note is enqueued at most once per run by this plugin: OpenClaw
+// dedupes an idempotencyKey only among PENDING injections, so a note a turn has
+// already consumed would otherwise be queued again for the turn after.
 const END_HOOK = "agent_end";
 const END_TIMEOUT_MS = 2000;
+// The most the gate waits for OpenClaw to accept the note, before answering the
+// block. Far below DECISION_HOOK_TIMEOUT_MS together with the other waits.
+const ENQUEUE_WAIT_MS = 1000;
 // Used when the listener's note carries no usable ttlMs: one hour.
 const NOTE_TTL_MS = 3_600_000;
 
 // The latest in-flight forward of each run.
 const inflight = new Map();
+
+// Notes this plugin has handed (or is handing) to OpenClaw, by idempotency key:
+// at most one enqueue per run. Bounded: the oldest keys are forgotten first.
+const MAX_NOTED_RUNS = 512;
+const noted = new Set();
+
+function claimNote(key) {
+  if (noted.has(key)) {
+    return false;
+  }
+  noted.add(key);
+  if (noted.size > MAX_NOTED_RUNS) {
+    noted.delete(noted.values().next().value);
+  }
+  return true;
+}
 
 function log(api, level, message) {
   try {
@@ -177,6 +205,12 @@ function injectionApi(api) {
 // open: nothing here throws, and OpenClaw rejects silently (`enqueued: false`
 // for a policy refusal, a duplicate, a limit), so the result is logged.
 async function enqueueNote(api, note, ctx) {
+  const key = typeof note?.idempotencyKey === "string" && note.idempotencyKey ? note.idempotencyKey : undefined;
+  if (key !== undefined && !claimNote(key)) {
+    logDetail(api, `[pathlayer] next-turn note ${key} already handed to OpenClaw`);
+    return;
+  }
+  let handed = false;
   try {
     const sessionKey = ctx?.sessionKey;
     if (typeof note?.text !== "string" || !note.text.trim()) {
@@ -201,6 +235,7 @@ async function enqueueNote(api, note, ctx) {
       injection.idempotencyKey = note.idempotencyKey;
     }
     const result = await enqueue.call(owner, injection);
+    handed = true;
     log(
       api,
       "info",
@@ -209,6 +244,11 @@ async function enqueueNote(api, note, ctx) {
     );
   } catch (err) {
     log(api, "warn", `[pathlayer] next-turn note failed: ${err}`);
+  } finally {
+    if (!handed && key !== undefined) {
+      // Not accepted (an error, no sessionKey, no API): a later answer may try.
+      noted.delete(key);
+    }
   }
 }
 
@@ -336,6 +376,10 @@ async function decide(api, event, ctx) {
           ? decision.blockReason
           : "Pathlayer stopped this run.";
       log(api, "warn", `[pathlayer] blocked ${event?.toolName}: ${reason}`);
+      if (decision.next_turn_note !== undefined) {
+        // OpenClaw awaits this hook: queue the note before the block is answered.
+        await Promise.race([enqueueNote(api, decision.next_turn_note, ctx), delay(ENQUEUE_WAIT_MS)]);
+      }
       return { block: true, blockReason: reason };
     }
   } catch (err) {
@@ -382,7 +426,9 @@ export const _internals = {
   ORDERING_WAIT_MS,
   SEND_TIMEOUT_MS,
   END_TIMEOUT_MS,
+  ENQUEUE_WAIT_MS,
   NOTE_TTL_MS,
+  resetNotes: () => noted.clear(),
   resetReachability: () => {
     reachable = undefined;
   },

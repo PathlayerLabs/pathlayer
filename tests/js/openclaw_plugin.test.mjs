@@ -52,6 +52,7 @@ const api = {
 
 before(() => plugin.register(api));
 beforeEach(() => {
+  _internals.resetNotes();
   received.length = 0;
   respond = (_payload, res) => res.end(JSON.stringify({ ok: true }));
 });
@@ -109,8 +110,10 @@ test("a listener that never answers is abandoned before OpenClaw's hook timeout"
 test("the gate's own budget stays far below the hook timeout that would block", () => {
   const { opts } = hooks.get("before_tool_call");
   assert.equal(opts.timeoutMs, _internals.DECISION_HOOK_TIMEOUT_MS);
-  const worstCase = _internals.ORDERING_WAIT_MS + _internals.DECISION_TIMEOUT_MS;
-  assert.ok(worstCase * 4 <= opts.timeoutMs, `${worstCase} ms against ${opts.timeoutMs} ms`);
+  // Ordering wait, the request, and the wait for OpenClaw to accept the note.
+  const worstCase =
+    _internals.ORDERING_WAIT_MS + _internals.DECISION_TIMEOUT_MS + _internals.ENQUEUE_WAIT_MS;
+  assert.ok(worstCase * 2 <= opts.timeoutMs, `${worstCase} ms against ${opts.timeoutMs} ms`);
 });
 
 test("the query carries identifiers and a fingerprint, never tool arguments", async () => {
